@@ -57,8 +57,7 @@ write-ahead log kept apart from the database.
 ## The first start
 
 On a volume with no database the container makes one, from these settings.
-Later starts do not read them, but for the two names, which the health check
-uses.
+Later starts read `PGDATA`, and the two names, which the health check uses.
 
 | Variable | Meaning |
 |---|---|
@@ -85,19 +84,25 @@ file's end are left out. A variable and its `_FILE` form cannot both be set.
   container's command line, or put it in `postgresql.conf` afterwards.
 - **Init files**: each `.sql` and `.sql.gz` file in
   `/docker-entrypoint-initdb.d` is applied to the first database, in the
-  order of the names, as the first role. The first error ends the start.
-  `.sh`, `.sql.xz` and `.sql.zst` files are refused, and any other is
-  ignored. Messages leave out the text of the statement that failed, since
-  it can hold a password.
+  order of the names, as the first role. The order is by byte, so capital
+  letters come before small ones: start each name with a number. The first
+  error in the SQL ends the start. `.sh`, `.sql.xz` and `.sql.zst` files
+  are refused, and any other is ignored. The log has the message of a
+  statement that failed and never its text, since that can hold a password.
+- **`\connect` to another role fails** in an init file, since the socket asks
+  for that role's password. Use `SET ROLE`.
 - **The health check fails until the first start is done**, so nothing that
   waits for it connects too early.
 - **A first start that is stopped or fails** can leave a database that is
   not whole. The container then refuses to start, and names the folder to
-  empty. What is wrong with the settings, the init files' names or the
-  command is found before anything is made.
+  empty. Most mistakes in the settings, the init files' names and the
+  command are found before anything is made.
 
-An init file can read a password from a file, so that it is not in the init
-file itself:
+**Shell commands in an init file do not work**, since there is no shell. `\!`
+and a command in backticks do nothing, **and the start does not stop**: a role
+whose password comes from `` \set pw `cat /run/secrets/app_password` `` is made
+with no password. `\o |…` and `\copy … program` end the start. To read a
+password from a file, use the server's own function:
 
     DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;
 
