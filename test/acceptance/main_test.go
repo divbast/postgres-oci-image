@@ -2,11 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
 
 // Package acceptance runs the acceptance suite against the image IMAGE
-// names, under the engine ENGINE names, docker unless it says podman.
-// Every container it starts runs under exactly the confinement the image's
-// contract claims, through divbast's harness, so no check can pass under a
-// looser one. With IMAGE unset there is nothing to test, and every test
-// skips.
+// names, under the engine ENGINE names, docker unless it says podman. With
+// IMAGE unset there is nothing to test, and every test skips.
 package acceptance
 
 import (
@@ -69,9 +66,7 @@ func sweep() error {
 }
 
 // underTest returns the engine $ENGINE names and the image $IMAGE names,
-// and skips t when IMAGE is unset, before either is needed: the engine
-// defaults to docker, and the contract fails rather than skips with no
-// image.
+// and skips t when IMAGE is unset, before either is needed.
 func underTest(t *testing.T) (e harness.Engine, image string) {
 	t.Helper()
 	image = os.Getenv("IMAGE")

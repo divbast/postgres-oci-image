@@ -3,9 +3,8 @@
 
 # Renovate for this repository, through divbast/ci's renovate.yml. Renovate
 # adds its own pull requests to the merge queue only while the repository
-# variable OCI_IMAGE_TEMPLATE_AUTOMERGE is `enabled`, compared without regard
-# to case. Unset, empty or anything else turns automerge off from the next
-# run.
+# variable POSTGRES_AUTOMERGE is `enabled`, compared without regard to case.
+# Unset, empty or anything else turns automerge off from the next run.
 
 name: renovate
 
@@ -14,7 +13,7 @@ on:
   # schedule of its own, so a run GitHub starts late still opens its pull
   # requests instead of finding itself outside a window.
   schedule:
-    - cron: '54 4,10,16,22 * * *'
+    - cron: '32 0,6,12,18 * * *'
   # A tick on the Dependency Dashboard takes effect now, without a wait.
   issues:
     types: [edited]
@@ -42,12 +41,10 @@ jobs:
     name: renovate
     uses: divbast/ci/.github/workflows/renovate.yml@8d56ae022d9b35acd3cc13ec52c544ad29813763 # v9.44.0
     with:
-      automerge: ${{ vars.OCI_IMAGE_TEMPLATE_AUTOMERGE == 'enabled' }}
+      automerge: ${{ vars.POSTGRES_AUTOMERGE == 'enabled' }}
       # The DHI login, without which dhi.io answers nothing: Renovate looks
       # up the pins of Docker Hardened Images with it, and divbast-apt-lock
-      # pulls the images it resolves apt.lock.json in. An app whose
-      # divbast/infra entry has no dhi = true reads both empty, and
-      # Renovate runs with no host rule.
+      # pulls the images it resolves apt.lock.json in.
       dhi-username: ${{ vars.DHI_USERNAME }}
     # The App's key lives in this repository's `renovate` environment, and a
     # called workflow sees an environment secret only when its caller passes
