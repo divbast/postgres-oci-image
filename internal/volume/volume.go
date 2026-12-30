@@ -83,33 +83,64 @@ func Open(root string) (*Volume, error) {
 	if err := syscall.Access(root, readWriteEnter); err != nil {
 		return nil, fmt.Errorf("%s is not writable by uid %d, which must own the volume: %w", root, uid, err)
 	}
-	if err := lock(filepath.Join(root, lockName), syscall.O_CREAT, "volume"); err != nil {
+	if err := lock(filepath.Join(root, lockName), syscall.O_RDWR|syscall.O_CREAT, "volume"); err != nil {
 		return nil, err
 	}
 	return &Volume{root: root}, nil
 }
 
-// LockData takes the database in pgdata as Open takes the volume, and is
-// called before anything in pgdata changes. The volume's own lock is not
-// enough: a database on a volume of its own, or in a part of one, can be
-// mounted inside two others, each with a lock of its own.
-func (*Volume) LockData(pgdata string) error {
-	// The one file that every database has, and that PostgreSQL never
-	// writes again
-	return lock(filepath.Join(pgdata, versionName), 0, "database")
+// NewFolder makes pgdata for a new database, where there is none yet, and
+// takes it as LockFolder does. pgdata must be empty: a file in it can be
+// from a database another container has made since Check looked.
+func (v *Volume) NewFolder(pgdata string) error {
+	if err := os.MkdirAll(pgdata, 0o700); err != nil {
+		return err
+	}
+	if err := v.LockFolder(pgdata); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(pgdata)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("a new database needs an empty folder, and %s holds files: set PGDATA to another folder inside %s", pgdata, v.root)
+	}
+	return nil
 }
 
-// lock takes the lock on the file name, which it opens with flags too, and
-// holds it for good. what is what the lock stands for.
+// LockFolder takes the data directory pgdata as Open takes the volume, and
+// is called before anything in it changes. The volume's own lock is not
+// enough: a database on a volume of its own, or in a part of one, can be
+// mounted inside two others, each with a lock of its own. The folder is
+// there before initdb has made its first file, so this lock keeps a second
+// container off a database that is only half made.
+func (*Volume) LockFolder(pgdata string) error {
+	// A folder can only be open for reading
+	return lock(pgdata, syscall.O_RDONLY|syscall.O_DIRECTORY, "database")
+}
+
+// LockData takes the database in pgdata once more, by a file in it. Between
+// two machines that share a folder over NFS this is the lock that counts:
+// Linux passes a file's lock on to the NFS server, and keeps a folder's to
+// itself. LockFolder's is the one that is there from the start.
+func (*Volume) LockData(pgdata string) error {
+	// The one file that every database has, and that PostgreSQL never
+	// writes again. Open for writing too, which NFS wants for a lock that
+	// is not shared
+	return lock(filepath.Join(pgdata, versionName), syscall.O_RDWR, "database")
+}
+
+// lock takes the lock on the file or folder name, which it opens with
+// flags, and holds it for good. what is what the lock stands for.
 func lock(name string, flags int, what string) error {
 	// A bare descriptor, never closed: the garbage collector closes an
 	// [os.File] nothing points to any more, and the lock would go with it.
 	// It is not close-on-exec, so the server and all its processes have it
 	// too. When PID 1 is killed, the kernel closes its files first and ends
 	// the container's other processes after, and until the last of them is
-	// gone they can still write. Open for writing too, which NFS wants for
-	// a lock that is not shared
-	fd, err := syscall.Open(name, syscall.O_RDWR|flags, 0o600)
+	// gone they can still write
+	fd, err := syscall.Open(name, flags, 0o600)
 	if err != nil {
 		return fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
 	}
@@ -132,7 +163,7 @@ func (v *Volume) Check(pgdata, major string) (first bool, err error) {
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return false, fmt.Errorf("PGDATA is %q, and must be a folder inside %s", pgdata, v.root)
 	}
-	err = v.checkMarker()
+	err = v.checkMarker(pgdata)
 	if err != nil {
 		return false, err
 	}
@@ -159,8 +190,9 @@ func (v *Volume) Check(pgdata, major string) (first bool, err error) {
 
 // checkMarker returns an error when a first start was cut short and left
 // something in its data directory. When it left nothing there, or someone
-// has emptied it since, checkMarker takes the marker away.
-func (v *Volume) checkMarker() error {
+// has emptied it since, checkMarker takes the marker away. A marker that
+// cannot be read is taken to be about pgdata.
+func (v *Volume) checkMarker(pgdata string) error {
 	name := filepath.Join(v.root, markerName)
 	text, err := os.ReadFile(name) //nolint:gosec // G304: the marker's one name, on the volume
 	if errors.Is(err, fs.ErrNotExist) {
@@ -170,7 +202,7 @@ func (v *Volume) checkMarker() error {
 	}
 	var m marker
 	if err = json.Unmarshal(text, &m); err != nil {
-		return fmt.Errorf("%s cannot be read, so the first start on this volume may not have finished: empty the volume, or put a backup on it: %w", name, err)
+		return fmt.Errorf("%s cannot be read, so the first start may not have finished: empty %s and remove %s, or, if you know that the database is whole, remove %s alone: %w", name, pgdata, name, name, err)
 	}
 	entries, err := os.ReadDir(m.Data)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -226,8 +258,8 @@ func (v *Volume) Unmark() error {
 // leaves: its process ID in pgdata, and its socket's in socketDir. A new
 // container has process IDs of its own, so the ID in either can be another
 // process's by now, and PostgreSQL would not start. It is called once
-// LockData has taken pgdata, and with no server started, so no server that
-// the lock reaches is using them.
+// LockFolder and LockData have taken pgdata, and with no server started, so
+// no server that the locks reach is using them.
 func RemoveStaleLocks(pgdata, socketDir string) error {
 	for _, name := range []string{
 		filepath.Join(pgdata, "postmaster.pid"),

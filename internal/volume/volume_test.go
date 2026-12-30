@@ -61,19 +61,46 @@ func TestOpen(t *testing.T) {
 	}
 }
 
-// TestLockData takes the lock of a database once, whichever volume each of
-// its users has open, and holds it as Open holds a volume's.
+// TestLockData holds the database, by its folder and by its PG_VERSION
+// alike, against a second container with a volume of its own, for as long
+// as the process lives.
 func TestLockData(t *testing.T) {
 	t.Parallel()
 	pgdata := t.TempDir()
 	write(t, filepath.Join(pgdata, "PG_VERSION"), "19\n")
-	if err := open(t).LockData(pgdata); err != nil {
+	for name, take := range map[string]func(*Volume, string) error{
+		"the folder": (*Volume).LockFolder, "PG_VERSION": (*Volume).LockData,
+	} {
+		if err := take(open(t), pgdata); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for range 2 {
+			wantError(t, take(open(t), pgdata), "another container is using this database", pgdata)
+			runtime.GC()
+		}
+	}
+}
+
+// TestNewFolder makes the folder of a new database and locks it. It takes
+// an empty one that is there, and neither one another container has nor one
+// with a file in it, which can be a database made a moment ago.
+func TestNewFolder(t *testing.T) {
+	t.Parallel()
+	v := open(t)
+	pgdata := filepath.Join(v.root, "19", "docker")
+	if err := v.NewFolder(pgdata); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		wantError(t, open(t).LockData(pgdata), "another container is using this database", pgdata)
-		runtime.GC()
+	if info, err := os.Stat(pgdata); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("the folder is %v, %v, want mode 0700", info, err)
 	}
+	wantError(t, open(t).NewFolder(pgdata), "another container is using this database", pgdata)
+	if err := open(t).NewFolder(t.TempDir()); err != nil {
+		t.Errorf("an empty folder: %v", err)
+	}
+	used := t.TempDir()
+	write(t, filepath.Join(used, "PG_VERSION"), "19\n")
+	wantError(t, open(t).NewFolder(used), used, "PGDATA")
 }
 
 // TestOpenNotWritable refuses a volume the image's user cannot write to,
@@ -237,6 +264,18 @@ func TestMarker(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestMarkerUnreadable sends the operator to the database's folder and the
+// marker, and to nothing else on the volume.
+func TestMarkerUnreadable(t *testing.T) {
+	t.Parallel()
+	v := open(t)
+	marker := filepath.Join(v.root, ".divbast-first-start")
+	write(t, marker, "{")
+	pgdata := v.root + "/" + data
+	_, err := v.Check(pgdata, major)
+	wantError(t, err, "empty "+pgdata+" and remove "+marker)
 }
 
 // TestUnmark ends a first start: the database is then like any other.
