@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+# A stand-in for readelf, for the checks of one file: prints what the
+# file beside FILE named after the option holds, FILE.-lW for -lW.
+set -euo pipefail
+cat "${!#}.${1}"
