@@ -4,9 +4,10 @@
 //! Preloaded into PostgreSQL's `initdb` in an image with no shell. glibc runs
 //! `popen` and `system` through /bin/sh; these stand-ins take only the command
 //! lines `initdb`, and the backend it starts, write, and run the program
-//! directly. Any other line fails as it would with no shell, after a line on
-//! stderr that starts with `divbast-initdb: refused:`. The image's PID 1 looks
-//! for those words, since `initdb` itself hides some failures and exits 0.
+//! directly. Any other line fails as it would with no shell. For each one, and
+//! for each program that could not be started, one line on stderr starts with
+//! `divbast-initdb: refused:`. The image's PID 1 looks for those words, since
+//! `initdb` itself hides some failures and exits 0.
 //!
 //! A value `initdb` puts in single quotes, as it does with a setting that
 //! holds a space or a comma, is one of the lines refused.
@@ -30,6 +31,8 @@ use nix::unistd::{Pid, pipe2};
 const POSTGRES: &str = concat!("/usr/lib/postgresql/", env!("PG_MAJOR"), "/bin/postgres");
 const LOCALE: &str = "/usr/bin/locale";
 const DEV_NULL: &str = "/dev/null";
+/// What every line on stderr about a program that did not run starts with.
+const REFUSED: &str = "divbast-initdb: refused:";
 /// What a shell that cannot be started reports: exit status 127.
 const NOT_RUN: c_int = 127 << 8;
 
@@ -103,15 +106,26 @@ fn parse(line: &str) -> Option<Command<'_>> {
     })
 }
 
+fn read(line: &CStr) -> Option<Command<'_>> {
+    line.to_str().ok().and_then(parse)
+}
+
+/// Says on stderr that `line` did not run, and why, as one line whatever it
+/// holds, since `{:?}` escapes a line break.
+fn refuse(line: &CStr, error: Errno) {
+    let said = if read(line).is_some() {
+        format!("{REFUSED} {line:?}: {error}\n")
+    } else {
+        format!("{REFUSED} {line:?}: not a command initdb writes\n")
+    };
+    // Not eprintln, which panics when stderr is closed
+    let _ = io::stderr().write_all(said.as_bytes());
+}
+
 /// Starts the program a command line names, with `pipe`'s end as the given
 /// descriptor. A line that is not taken fails with ENOENT, as a missing shell.
 fn spawn(line: &CStr, pipe: Option<(&OwnedFd, RawFd)>) -> nix::Result<Pid> {
-    let Some(command) = line.to_str().ok().and_then(parse) else {
-        let line = line.to_string_lossy();
-        // Not eprintln, which panics when stderr is closed
-        let _ = writeln!(io::stderr(), "divbast-initdb: refused: {line}");
-        return Err(Errno::ENOENT);
-    };
+    let command = read(line).ok_or(Errno::ENOENT)?;
 
     let mut actions = PosixSpawnFileActions::init()?;
     if let Some((end, fd)) = pipe {
@@ -178,12 +192,14 @@ fn open(line: &CStr, mode: &CStr) -> nix::Result<*mut FILE> {
         b"w" => (write, read, 0),
         _ => return Err(Errno::EINVAL),
     };
-    // SAFETY: the descriptor is open and given up to the stream, and mode is a
-    // C string that names the direction the descriptor was opened for.
-    let stream = unsafe { libc::fdopen(ours.into_raw_fd(), mode.as_ptr()) };
+    // SAFETY: the descriptor is open, and mode is a C string that names the
+    // direction it was opened for.
+    let stream = unsafe { libc::fdopen(ours.as_raw_fd(), mode.as_ptr()) };
     if stream.is_null() {
         return Err(Errno::last());
     }
+    // The stream owns the descriptor now
+    let _ = ours.into_raw_fd();
     match spawn(line, Some((&theirs, fd))) {
         Ok(pid) => {
             streams().push((stream as usize, pid));
@@ -203,7 +219,10 @@ fn open(line: &CStr, mode: &CStr) -> nix::Result<*mut FILE> {
 pub unsafe extern "C" fn popen(line: *const c_char, mode: *const c_char) -> *mut FILE {
     // SAFETY: the caller passes two C strings.
     let (line, mode) = unsafe { (CStr::from_ptr(line), CStr::from_ptr(mode)) };
-    open(line, mode).unwrap_or_else(|error| fail(error, ptr::null_mut()))
+    open(line, mode).unwrap_or_else(|error| {
+        refuse(line, error);
+        fail(error, ptr::null_mut())
+    })
 }
 
 /// # Safety
@@ -232,13 +251,48 @@ pub unsafe extern "C" fn system(line: *const c_char) -> c_int {
     let line = unsafe { CStr::from_ptr(line) };
     match spawn(line, None) {
         Ok(pid) => wait(pid).unwrap_or_else(|error| fail(error, -1)),
-        Err(error) => fail(error, NOT_RUN),
+        Err(error) => {
+            refuse(line, error);
+            fail(error, NOT_RUN)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the C functions in a process of its own, whose stderr it reads.
+    /// The server is not in the image the tests run in, so it cannot start.
+    #[test]
+    fn says_on_one_line_what_it_did_not_run() {
+        const CHILD: &str = "DIVBAST_INITDB_TEST_CHILD";
+        let not_started = CString::new(format!("\"{POSTGRES}\" --check")).unwrap();
+        if env::var_os(CHILD).is_some() {
+            // SAFETY: every argument is a C string.
+            unsafe {
+                assert_eq!(system(c"id\nid \xff".as_ptr()), NOT_RUN);
+                assert_eq!(system(not_started.as_ptr()), NOT_RUN);
+                assert!(popen(not_started.as_ptr(), c"r".as_ptr()).is_null());
+            }
+            return;
+        }
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::says_on_one_line_what_it_did_not_run",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let refused = format!("{REFUSED} \"id\\nid \\xff\": not a command initdb writes");
+        let failed = format!("{REFUSED} {not_started:?}: ENOENT: No such file or directory");
+        let stderr = String::from_utf8(child.stderr).unwrap();
+        let said: Vec<_> = stderr.lines().filter(|l| l.contains("divbast")).collect();
+        assert_eq!(said, [refused, failed.clone(), failed], "{stderr}");
+    }
 
     #[test]
     fn takes_only_what_initdb_writes() {
