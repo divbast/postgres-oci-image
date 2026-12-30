@@ -244,8 +244,10 @@ func TestStopWithIdleClient(t *testing.T) {
 // TestStaleLockFile starts on a volume whose last container was killed, and
 // whose lock file names a process ID that a thread of the new container's
 // PID 1 has. PostgreSQL takes that thread for a server that still runs.
-// The ID is one PID 1's threads had in the first container; both start the
-// same way, so they have the same ones.
+// The ID is one PID 1's threads had in the first container. Both containers
+// start the same way, so the new one has most likely given it to a thread
+// too, but nothing makes it: where it has not, the test passes and shows
+// nothing.
 func TestStaleLockFile(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
@@ -253,6 +255,8 @@ func TestStaleLockFile(t *testing.T) {
 	c := startHealthy(t, e, onVolume(image, volume, volumeRoot))
 	thread := query(t, c, "SELECT min(id::int) FROM pg_ls_dir('/proc/1/task') AS id WHERE id::int > 1")
 	lock := query(t, c, "SHOW data_directory") + "/postmaster.pid"
+	// The kill comes straight after: a server looks at its lock file once a
+	// minute, and stops when it finds another process's ID there
 	query(t, c, "COPY (SELECT "+thread+") TO '"+lock+"'")
 	signal(t, e, c, "KILL")
 	exitCode(t, c)
@@ -263,7 +267,9 @@ func TestStaleLockFile(t *testing.T) {
 
 // TestOneContainerPerVolume gives one volume to three containers. The
 // second is refused while the first runs, and does it no harm; the third
-// starts once the first was killed.
+// starts once the first was killed. The server itself holds the locks of
+// the volume and of the database, so neither goes before its last process
+// does.
 func TestOneContainerPerVolume(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
@@ -272,8 +278,60 @@ func TestOneContainerPerVolume(t *testing.T) {
 	first := startHealthy(t, e, onVolume(image, volume, volumeRoot))
 	harness.Refuses(t, e, onVolume(image, volume, volumeRoot), 1, "a second container", "another container is using this volume")
 	harness.Equal(checks, "the first still answers", "1", query(t, first, "SELECT 1"))
+	harness.Equal(checks, "the server's processes hold both locks", "2", query(t, first,
+		"SELECT count(*) FROM pg_ls_dir('/proc/self/fdinfo') AS fd WHERE pg_read_file('/proc/self/fdinfo/' || fd, true) LIKE '%FLOCK%'"))
 	signal(t, e, first, "KILL")
 	exitCode(t, first)
 	third := startHealthy(t, e, onVolume(image, volume, volumeRoot))
 	harness.Equal(checks, "a third answers once the first was killed", "1", query(t, third, "SELECT 1"))
+}
+
+// TestOneContainerPerDatabase gives two containers a volume each, and one
+// database on a third volume that both mount inside their own.
+func TestOneContainerPerDatabase(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	shared := harness.Mount{Source: database(t, e, image), Target: volumeRoot + "/shared", Volume: true}
+	onShared := func() *harness.RunSpec {
+		spec := onVolume(image, emptyVolume(t, e), volumeRoot)
+		spec.Mounts = append(spec.Mounts, shared)
+		spec.Env = map[string]string{"PGDATA": shared.Target + "/19/docker"}
+		return spec
+	}
+	first := startHealthy(t, e, onShared())
+	harness.Refuses(t, e, onShared(), 1, "a second container", "another container is using this database")
+	harness.Equal(harness.NewChecks(t), "the first still answers", "1", query(t, first, "SELECT 1"))
+}
+
+// TestOtherDataDirectory refuses a command or a settings file that sends
+// the server to another folder than PGDATA, the one PID 1 has checked and
+// locked. A command PostgreSQL does not take gets PostgreSQL's own words.
+func TestOtherDataDirectory(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	volume := database(t, e, image)
+	c := startHealthy(t, e, onVolume(image, volume, volumeRoot))
+	pgdata := query(t, c, "SHOW data_directory")
+	query(t, c, "COPY (SELECT $$data_directory = '"+volumeRoot+"'$$) TO '"+pgdata+"/other.conf'")
+	signal(t, e, c, "TERM")
+	exitCode(t, c)
+	for _, r := range []struct {
+		what, says string
+		words      []string
+	}{
+		{"with -D", "set PGDATA instead", []string{"-D", volumeRoot, "-c", "config_file=" + pgdata + "/postgresql.conf"}},
+		{"with a settings file", "set PGDATA instead", []string{"-c", "config_file=" + pgdata + "/other.conf"}},
+		{"with a wrong word", "unrecognized configuration parameter", []string{"--no-such-setting=1"}},
+	} {
+		harness.Refuses(t, e, onVolume(image, volume, volumeRoot, r.words...), 1, r.what, r.says)
+	}
+}
+
+// TestHealthWithNoServer runs the health check where nothing answers.
+func TestHealthWithNoServer(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	spec := onVolume(image, "", "")
+	spec.Entrypoint = []string{binary, "health"}
+	harness.Refuses(t, e, spec, 1, "health with no server", "unhealthy: PostgreSQL does not answer")
 }

@@ -107,13 +107,24 @@ checks Docker's signature on each before anything is built:
 ### PID 1
 
 `cmd/divbast-postgres` is PID 1 and the health check, on ci's `supervise`,
-and `internal/volume` looks after the volume. `serve` checks the volume,
-removes the lock files of a server that was killed, and runs the server.
+and `internal/volume` looks after the volume. `serve` checks and locks the
+volume and the database, removes the lock files of a server that was
+killed, and runs the server.
 **It never deletes a database.**
 
-- **The volume's lock is a bare descriptor, never an `*os.File`**: the
-  garbage collector closes a file nothing points to, and the lock goes with
-  it. It is what makes removing `postmaster.pid` safe, so it comes first
+- **Two locks make removing `postmaster.pid` safe, so both come first**: one
+  on a file in the volume's root, and one on the database's `PG_VERSION`,
+  since one database can be mounted inside two volumes
+- **A lock is a bare descriptor, never an `*os.File`**: the garbage
+  collector closes a file nothing points to, and the lock goes with it
+- **A lock is not close-on-exec, on purpose**: the server inherits it. When
+  PID 1 is killed, its files close before the server's processes are killed,
+  and one of those could still write while another container starts. So
+  every other program PID 1 starts must have ended before `serve` does
+- **The server's data directory is `PGDATA` or nothing**: `serve` asks the
+  server which one it would use, with `-C data_directory` after the
+  container's command, and refuses any other. Never look for `-D` in the
+  words instead: a settings file can name one too
 - **Every program PID 1 starts gets its environment from `childEnv`**, never
   nil, which `supervise` takes for PID 1's own: a password is in that, and
   `LD_PRELOAD` is for `initdb` alone

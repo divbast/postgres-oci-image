@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,24 +46,26 @@ func serve(words []string) int {
 	reloads := make(chan os.Signal, 1)
 	signal.Notify(reloads, syscall.SIGHUP)
 
-	pgdata := os.Getenv("PGDATA")
-	if err := prepare(pgdata); err != nil {
-		fmt.Fprintln(os.Stderr, "divbast-postgres:", err)
-		return 1
+	if len(words) > 0 && words[0] == "postgres" {
+		words = words[1:]
 	}
+	server := slices.Concat([]string{program("postgres"), "-c", "unix_socket_directories=" + socketDir}, words)
+	pgdata := os.Getenv("PGDATA")
+	err := prepare(ctx, server, pgdata)
 	if ctx.Err() != nil {
 		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "divbast-postgres:", err)
+		return 1
 	}
 	// Only now: a lock file left by another container names no server of
 	// this one
 	go passReloads(reloads, pgdata)
 
-	if len(words) > 0 && words[0] == "postgres" {
-		words = words[1:]
-	}
 	code, err := supervise.Run(ctx, &supervise.Program{
 		Name: "postgres",
-		Argv: slices.Concat([]string{program("postgres"), "-c", "unix_socket_directories=" + socketDir}, words),
+		Argv: server,
 		Env:  childEnv(os.Environ()),
 		// The fast shutdown, which ends the clients' sessions: SIGTERM
 		// would wait for each client to leave
@@ -78,9 +81,9 @@ func serve(words []string) int {
 	return code
 }
 
-// prepare takes the volume for this container, and leaves it ready for the
-// server to start on the database in pgdata.
-func prepare(pgdata string) error {
+// prepare takes the volume and the database in pgdata for this container,
+// and leaves them ready for server, the server's command line, to start.
+func prepare(ctx context.Context, server []string, pgdata string) error {
 	mounts, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return err
@@ -100,7 +103,52 @@ func prepare(pgdata string) error {
 	if first {
 		return fmt.Errorf("%s holds no database, and this image cannot make one yet", volumeRoot)
 	}
+	if err := checkDataDirectory(ctx, server, pgdata); err != nil {
+		return err
+	}
+	if err := v.LockData(pgdata); err != nil {
+		return err
+	}
 	return volume.RemoveStaleLocks(pgdata, socketDir)
+}
+
+// checkDataDirectory returns an error unless server, the server's command
+// line, starts it on pgdata, the one folder that is checked and locked. The
+// server is asked, since its arguments and its settings files have many
+// ways to name another. What it has to say about a wrong one goes to the
+// log.
+func checkDataDirectory(ctx context.Context, server []string, pgdata string) error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	// It prints the setting, and starts nothing
+	p, err := supervise.Start(slices.Concat(server, []string{"-C", "data_directory"}), childEnv(os.Environ()), w, os.Stderr)
+	err = errors.Join(err, w.Close())
+	if err != nil {
+		return err
+	}
+	// It has ended before serve goes on: a program that runs on beside the
+	// server could hold the locks for longer than the server does
+	if code := exitStatus(ctx, p); code != 0 {
+		return fmt.Errorf("PostgreSQL does not take the container's command or its settings files: it exited with status %d", code)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	if dir := filepath.Clean(strings.TrimSuffix(string(out), "\n")); dir != filepath.Clean(pgdata) {
+		return fmt.Errorf("the container's command or a settings file has the server use %s, and PGDATA is %s: leave the folder out of them, and set PGDATA instead", dir, pgdata)
+	}
+	return nil
+}
+
+// exitStatus waits for p to end, and returns its exit status, or -1 when a
+// signal ended it. It kills p once ctx ends.
+func exitStatus(ctx context.Context, p *supervise.Process) int {
+	defer context.AfterFunc(ctx, func() { p.Signal(syscall.SIGKILL) })()
+	return p.Status().ExitStatus()
 }
 
 // passReloads passes each SIGHUP PID 1 gets on to the server, which reads
@@ -134,8 +182,20 @@ func serverPID(pgdata string) int {
 func health(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, healthWithin)
 	defer cancel()
-	_, err := run(ctx, clientEnv(), program("pg_isready"), "-q", "-h", socketDir, "-p", "5432")
-	return err
+	p, err := supervise.Start([]string{program("pg_isready"), "-q", "-h", socketDir, "-p", "5432"}, clientEnv(), nil, os.Stderr)
+	if err != nil {
+		return err
+	}
+	switch code := exitStatus(ctx, p); code {
+	case 0:
+		return nil
+	case 1:
+		return errors.New("PostgreSQL is starting, recovering or stopping, and takes no connections")
+	case 2:
+		return fmt.Errorf("PostgreSQL does not answer on its socket in %s", socketDir)
+	default:
+		return fmt.Errorf("pg_isready ended with status %d", code)
+	}
 }
 
 // run runs one of PostgreSQL's programs to its end, and returns what it

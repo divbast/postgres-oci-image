@@ -9,12 +9,13 @@
 //	divbast-postgres health         check the server, as the HEALTHCHECK does
 //	divbast-postgres version        print PostgreSQL's version
 //
-// serve takes the volume at /var/lib/postgresql for this container alone,
-// checks that it holds a database of the image's major version, and runs
-// the server on it. words are the server's own arguments, and a first word
-// postgres is left out. A SIGTERM or SIGINT stops the server with its fast
-// shutdown. A SIGHUP has it read its settings files again. When the server
-// ends by itself, so does serve.
+// serve takes the volume at /var/lib/postgresql, and the database on it, for
+// this container alone. It checks that the database is of the image's major
+// version and is where PGDATA says, and runs the server on it. words are
+// the server's own arguments, and a first word postgres is left out. A
+// SIGTERM or SIGINT stops the server with its fast shutdown. A SIGHUP has it
+// read its settings files again. When the server ends by itself, so does
+// serve.
 //
 // health asks the server for an answer over its socket. It prints nothing
 // when the server takes connections, and one line when it does not.

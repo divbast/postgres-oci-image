@@ -31,10 +31,17 @@ write-ahead log kept apart from the database.
 
 - **The volume is required.** The container does not start without one at
   `/var/lib/postgresql`. The volume must belong to uid 65532.
-- **One volume, one container.** The container locks the volume while it
-  runs, and a second one on the same volume does not start.
+- **One database, one container.** The container locks the volume and the
+  database while it runs, and a second one on either does not start. This
+  holds between containers on one machine. Between machines it holds only
+  where the file system they share passes locks on. It does not hold on a
+  network drive mounted with local locks, or between containers that each
+  run in a virtual machine of their own. There, two servers on one database
+  destroy it, so make sure yourself that only one runs.
 - **The command is the server's own arguments**, such as
   `-c max_connections=42`, with or without the word `postgres` in front.
+  They cannot name another data directory, and neither can a settings file:
+  set `PGDATA`, to a folder inside the volume.
 - **To stop**, the container sends the server its fast shutdown, which ends
   every client's session, and waits for it. Give a large database a long
   stop timeout (`docker stop -t`): the engine kills a container that is not
