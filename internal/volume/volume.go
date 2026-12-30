@@ -209,27 +209,40 @@ func (v *Volume) checkMarker(pgdata string) error {
 		return err
 	}
 	if len(entries) == 0 {
-		return v.Unmark()
+		// The mark on the folder stays: where the folder is not mounted
+		// now, the database is still there, and no more whole
+		return v.removeMarker()
 	}
 	folders := m.Data
 	if m.WAL != "" {
 		folders += " and " + m.WAL
 	}
-	return fmt.Errorf("the first start on this volume did not finish, so its database is not whole: empty %s, and start again", folders)
+	return unfinished(folders)
 }
 
-// Mark says on the volume that a first start has begun, which fills pgdata,
-// and waldir when that is not empty. The marker is on the disk, whole, when
-// Mark returns.
+// Mark says that a first start has begun, which fills pgdata, and waldir
+// when that is not empty: by a marker in the volume's root, and by one on
+// pgdata itself, which NewFolder has taken. Both are on the disk, whole,
+// when Mark returns. The first names what to empty. The second goes with
+// the folder, where that is mounted inside another volume. It is an
+// attribute of the folder and no file in it, since initdb wants it empty.
+// On a file system that has no such attributes the first is the only one,
+// and a database half made is not seen from another volume.
 func (v *Volume) Mark(pgdata, waldir string) error {
+	if err := setMark(pgdata); err != nil {
+		return fmt.Errorf("marking %s: %w", pgdata, err)
+	}
+	if err := syncDir(pgdata); err != nil {
+		return err
+	}
 	text, err := json.Marshal(marker{Data: pgdata, WAL: waldir})
 	if err != nil {
 		return err
 	}
 	name := filepath.Join(v.root, markerName)
 	// Under another name first, so that a crash leaves no half of one
-	unfinished := name + ".new"
-	f, err := os.OpenFile(unfinished, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the marker's one name, on the volume
+	part := name + ".new"
+	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the marker's one name, on the volume
 	if err != nil {
 		return err
 	}
@@ -238,20 +251,51 @@ func (v *Volume) Mark(pgdata, waldir string) error {
 	if err != nil {
 		return err
 	}
-	err = os.Rename(unfinished, name)
+	err = os.Rename(part, name)
 	if err != nil {
 		return err
 	}
 	return syncDir(v.root)
 }
 
-// Unmark says that the first start has finished. That is on the disk when
-// Unmark returns.
-func (v *Volume) Unmark() error {
+// Unmark says that the first start, which filled pgdata, has finished. That
+// is on the disk when Unmark returns.
+func (v *Volume) Unmark(pgdata string) error {
+	if err := removeMark(pgdata); err != nil {
+		return fmt.Errorf("taking the mark off %s: %w", pgdata, err)
+	}
+	if err := syncDir(pgdata); err != nil {
+		return err
+	}
+	return v.removeMarker()
+}
+
+// removeMarker removes the marker in the volume's root alone.
+func (v *Volume) removeMarker() error {
 	if err := os.Remove(filepath.Join(v.root, markerName)); err != nil {
 		return err
 	}
 	return syncDir(v.root)
+}
+
+// CheckWhole returns an error when the first start that made the database
+// in pgdata did not finish, by the mark on pgdata. It is called once
+// LockFolder has taken pgdata: one that is still at work holds it.
+func (*Volume) CheckWhole(pgdata string) error {
+	marked, err := hasMark(pgdata)
+	if err != nil {
+		return fmt.Errorf("looking for the mark of a first start on %s: %w", pgdata, err)
+	}
+	if marked {
+		return unfinished(pgdata)
+	}
+	return nil
+}
+
+// unfinished is the refusal of a database whose first start did not finish.
+// folders are those to empty.
+func unfinished(folders string) error {
+	return fmt.Errorf("the first start on this volume did not finish, so its database is not whole: empty %s, and start again", folders)
 }
 
 // RemoveStaleLocks removes the two lock files a server that was killed

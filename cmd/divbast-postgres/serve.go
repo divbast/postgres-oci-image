@@ -102,6 +102,10 @@ func prepare(ctx context.Context, server []string, pgdata string) error {
 	if err != nil {
 		return err
 	}
+	err = firststart.RemoveWork()
+	if err != nil {
+		return err
+	}
 	first, err := v.Check(pgdata, major)
 	if err != nil {
 		return err
@@ -111,10 +115,8 @@ func prepare(ctx context.Context, server []string, pgdata string) error {
 		if err != nil && ctx.Err() != nil {
 			return errUnfinished
 		}
-	} else if err = v.LockFolder(pgdata); err == nil {
-		// Only then: a container whose first start is still at work holds
-		// the folder, and is about to take this one
-		err = v.LockData(pgdata)
+	} else {
+		err = takeDatabase(v, pgdata)
 	}
 	if err != nil {
 		return err
@@ -123,6 +125,19 @@ func prepare(ctx context.Context, server []string, pgdata string) error {
 		return err
 	}
 	return volume.RemoveStaleLocks(pgdata, socketDir)
+}
+
+// takeDatabase takes the database in pgdata, which must be whole, for this
+// container. The folder comes first: a container whose first start is still
+// at work holds it, and is about to take the database.
+func takeDatabase(v *volume.Volume, pgdata string) error {
+	if err := v.LockFolder(pgdata); err != nil {
+		return err
+	}
+	if err := v.CheckWhole(pgdata); err != nil {
+		return err
+	}
+	return v.LockData(pgdata)
 }
 
 // firstStart makes the database the settings ask for on v.

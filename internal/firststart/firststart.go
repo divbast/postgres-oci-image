@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -55,6 +56,11 @@ type start struct {
 	files   []string // the init files, in order
 }
 
+// RemoveWork removes the first start's own folder. A container that was
+// killed in its first start leaves it, with the password in it, where /tmp
+// outlives the container.
+func RemoveWork() error { return os.RemoveAll(work) }
+
 // Run makes the database s asks for on v, and leaves it ready for server,
 // the server's command line. environ is PID 1's environment. Once ctx ends,
 // Run ends the program that is running and returns an error.
@@ -63,12 +69,10 @@ func Run(ctx context.Context, s *settings.Settings, v *volume.Volume, server, en
 	if err != nil {
 		return err
 	}
-	// A /tmp that outlives the container can still hold a killed one's
-	err = errors.Join(os.RemoveAll(work), os.Mkdir(work, 0o700))
-	if err != nil {
+	if err := os.Mkdir(work, 0o700); err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(work) }()
+	defer func() { _ = RemoveWork() }()
 	f := &start{Settings: *s, server: server, environ: environ, files: files}
 	if err := f.checkCommand(ctx); err != nil {
 		return err
@@ -97,7 +101,7 @@ func Run(ctx context.Context, s *settings.Settings, v *volume.Volume, server, en
 	if err := f.fill(ctx); err != nil {
 		return err
 	}
-	return v.Unmark()
+	return v.Unmark(s.Data)
 }
 
 // say writes a line of PID 1's own to the log.
@@ -145,7 +149,7 @@ func (f *start) initdb(ctx context.Context) error {
 		return err
 	}
 	argv := []string{
-		f.bin("initdb"), "--pgdata=" + f.Data, "--username=" + f.User, "--pwfile=" + password,
+		f.bin("initdb"), "--username=" + f.User, "--pwfile=" + password,
 		"--auth-local=scram-sha-256", "--auth-host=scram-sha-256", "--no-instructions",
 	}
 	if !settings.Locale(f.InitdbArgs) {
@@ -156,8 +160,10 @@ func (f *start) initdb(ctx context.Context) error {
 	if f.WALDir != "" {
 		argv = append(argv, "--waldir="+f.WALDir)
 	}
-	// Last, so that the operator's own win
+	// The operator's own come after the image's, so that they win, and the
+	// folder after those: it is the one that is locked and marked
 	argv = append(argv, f.InitdbArgs...)
+	argv = append(argv, "--pgdata="+f.Data)
 
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -172,7 +178,7 @@ func (f *start) initdb(ctx context.Context) error {
 	// initdb removes what it has made when it ends on a SIGINT
 	stop := func() { p.Signal(syscall.SIGINT) }
 	defer context.AfterFunc(ctx, stop)()
-	bad := relay(os.Stderr, r, f.Password, stop)
+	bad := relay(os.Stderr, r, stop)
 	code := p.Status().ExitStatus()
 	switch _, err := os.Stat(filepath.Join(f.Data, "PG_VERSION")); {
 	case bad:
@@ -182,19 +188,20 @@ func (f *start) initdb(ctx context.Context) error {
 	case code != 0:
 		return fmt.Errorf("initdb made no database: it ended with status %d", code)
 	case err != nil:
-		return fmt.Errorf("initdb made no database in PGDATA, though it ended well: POSTGRES_INITDB_ARGS can hold no other folder, and no option that makes no database: %w", err)
+		return fmt.Errorf("initdb made no database, though it ended well: take out of POSTGRES_INITDB_ARGS what has it do something else: %w", err)
 	}
 	return nil
 }
 
-// relay passes on to log what initdb says, by the line, until it and all it
-// has started have ended. It reports whether the library refused a command
-// line, and calls tell at the first. A line that holds password has it
-// taken out: initdb's own server logs the statement that sets it when the
-// operator has it log statements.
-func relay(log io.Writer, said io.Reader, password string, tell func()) bool {
-	inSQL := strings.NewReplacer(`'`, `''`, `\`, `\\`).Replace(password)
-	hide := strings.NewReplacer(inSQL, "***", password, "***")
+// secret is where initdb's own server writes the password when the
+// operator has it log statements or parse trees: in the one statement that
+// sets it, up to the line's end.
+var secret = regexp.MustCompile(`(WITH PASSWORD |:arg ").*`)
+
+// relay passes on to log what initdb says, without the password, by the
+// line, until it and all it has started have ended. It reports whether the
+// library refused a command line, and calls tell at the first.
+func relay(log io.Writer, said io.Reader, tell func()) bool {
 	told := false
 	lines := bufio.NewReader(said)
 	for {
@@ -204,7 +211,7 @@ func relay(log io.Writer, said io.Reader, password string, tell func()) bool {
 			told = true
 			tell()
 		}
-		_, _ = hide.WriteString(log, line)
+		_, _ = io.WriteString(log, secret.ReplaceAllString(line, "${1}***"))
 		if err != nil {
 			return told
 		}
@@ -233,8 +240,10 @@ func (f *start) fill(ctx context.Context) error {
 	}
 	p, err := supervise.Start(slices.Concat(f.server, []string{
 		"-c", "listen_addresses=", "-c", "port=" + port, "-c", "unix_socket_directories=" + work,
-		// An init file can hold a password. The log gets the message of a
-		// statement that fails, and neither its text nor the one it ran
+		// An init file can hold a password. The log gets no statement, and
+		// of one that fails the message alone. Last, since the command may
+		// have the server log every statement
+		"-c", "log_statement=none", "-c", "log_min_duration_statement=-1",
 		"-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse",
 	}), program.Env(f.environ), os.Stdout, os.Stderr)
 	if err != nil {

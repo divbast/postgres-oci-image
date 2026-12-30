@@ -238,6 +238,9 @@ func TestMarker(t *testing.T) {
 			v := open(t)
 			pgdata := v.root + "/" + data
 			marker := filepath.Join(v.root, ".divbast-first-start")
+			if err := v.NewFolder(pgdata); err != nil {
+				t.Fatal(err)
+			}
 			if err := v.Mark(pgdata, wal); err != nil {
 				t.Fatal(err)
 			}
@@ -284,7 +287,7 @@ func TestUnmark(t *testing.T) {
 	v := open(t)
 	pgdata := v.root + "/" + data
 	write(t, filepath.Join(pgdata, "PG_VERSION"), "19\n")
-	if err := errors.Join(v.Mark(pgdata, ""), v.Unmark()); err != nil {
+	if err := errors.Join(v.Mark(pgdata, ""), v.Unmark(pgdata)); err != nil {
 		t.Fatal(err)
 	}
 	first, err := v.Check(pgdata, major)

@@ -147,25 +147,34 @@ when it fails.
 
 `firststart.Run`, in this order: everything that can be refused, by the
 settings, the init files and the container's command; the data folder, its
-lock and the marker, `.divbast-first-start` in the volume's root; `initdb`;
+lock and the marks of an unfinished first start; `initdb`;
 a server on a socket in `/tmp/first-start`, for `createdb` and the init
-files; and last, the marker's removal.
+files; and last, the marks' removal.
 
 - **Nothing is made before the last check that can come first.** A refusal
   leaves only the lock's file on the volume. The server reads the command
   once then, on a scratch folder, and again on the real one, so that no init
   file runs on another database
-- **A marker with files in the data folder is refused on every later start.**
-  An empty data folder takes the marker away: `initdb` cleans up when PID 1
+- **There are two marks, and both are needed**: the file
+  `.divbast-first-start` in the volume's root, which names the folders to
+  empty, and the extended attribute `user.divbast.first-start` on the data
+  folder, which goes where the folder goes, into another volume too. It is
+  an attribute because `initdb` wants the folder empty. A file system
+  without attributes has the file alone
+- **A mark with files in the data folder is refused on every later start.**
+  An empty data folder takes the marker file away: `initdb` cleans up when PID 1
   ends it with SIGINT, which a stop and a refused command line both do
 - **The first start's server never listens where `health` looks**: a client
   that waits for a healthy container would connect, and be cut off
-- **No password reaches the log.** `log_min_error_statement=panic` and
+- **`--pgdata` is `initdb`'s last argument**, after the operator's own, so
+  that a `-D` of theirs cannot put the database where no lock and no mark is
+- **No password reaches the log.** The first start's server logs no
+  statements, whatever the command says. `log_min_error_statement=panic` and
   `log_error_verbosity=terse` for that server and `VERBOSITY=terse` for
   `psql` are all needed: each alone lets the text of a failing statement
-  through. `initdb`'s own server logs the statement that sets the password
-  when the operator has it log statements, so `relay` takes the password out
-  of what `initdb` says
+  through. `initdb`'s own server logs the statement that sets the password,
+  or its parse tree, when the operator has it do so, and `relay` cuts those
+  lines where the password starts
 - **`listen_addresses` is `'*'` already**, from DHI's package. A test holds
   that, and nothing sets it
 - **A `.sql.gz` is read to its end twice**: before anything is made, since

@@ -36,26 +36,29 @@ func initFiles(ctx context.Context, dir string, log io.Writer) ([]string, error)
 	var files []string
 	for _, entry := range entries {
 		file := filepath.Join(dir, entry.Name())
+		var read func(string) error
 		switch name := entry.Name(); {
 		// The official image passes these over too. Kubernetes keeps the
 		// files it mounts in such folders
 		case strings.HasPrefix(name, "."):
-			say(log, "ignoring %s", file)
-			continue
 		case strings.HasSuffix(name, ".sh"):
 			return nil, fmt.Errorf("%s cannot run, since this image has no shell: write it as SQL, in a .sql file", file)
 		case strings.HasSuffix(name, ".sql.xz"), strings.HasSuffix(name, ".sql.zst"):
 			return nil, fmt.Errorf("%s cannot be unpacked by this image: use a .sql or a .sql.gz file", file)
 		case strings.HasSuffix(name, zippedSuffix):
 			// psql would run the half of a damaged one, and report success
-			err = unzip(ctx, io.Discard, file)
+			read = func(file string) error { return unzip(ctx, io.Discard, file) }
 		case strings.HasSuffix(name, ".sql"):
-			err = readable(file)
-		default:
+			read = readable
+		}
+		if read == nil {
 			say(log, "ignoring %s", file)
 			continue
 		}
-		if err != nil {
+		if err := regular(file); err != nil {
+			return nil, err
+		}
+		if err := read(file); err != nil {
 			return nil, err
 		}
 		files = append(files, file)
@@ -63,17 +66,23 @@ func initFiles(ctx context.Context, dir string, log io.Writer) ([]string, error)
 	return files, nil
 }
 
-// readable returns an error unless file can be read, which a folder cannot.
+// regular returns an error unless file, or what it links to, is a regular
+// file. To open a pipe would wait for its writer.
+func regular(file string) error {
+	info, err := os.Stat(file)
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a file: an engine makes a folder in the place of a file to mount that is not there", file)
+	}
+	return err
+}
+
+// readable returns an error unless file can be read.
 func readable(file string) error {
 	f, err := os.Open(file) //nolint:gosec // G304: an init file of the operator's
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	if _, err := f.Read(make([]byte, 1)); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	return nil
+	return f.Close()
 }
 
 // unzip writes to w what gzip has packed in file, and stops once ctx ends.

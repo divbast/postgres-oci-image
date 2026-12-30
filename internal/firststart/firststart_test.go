@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -57,7 +58,14 @@ func TestInitFilesRefuses(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(missing, "missing.sql"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	wantRefused(t, missing, "missing.sql")
+	wantRefused(t, missing, "missing.sql is not a file")
+
+	// Opening one waits for a writer, and a stop would not be seen
+	pipes := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(pipes, "pipe.sql.gz"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, pipes, "pipe.sql.gz is not a file")
 
 	unreadable := t.TempDir()
 	if err := os.Chmod(unreadable, 0); err != nil {
@@ -101,28 +109,24 @@ func zipped(t *testing.T, text string) string {
 	return b.String()
 }
 
-// TestRelay passes on what initdb says without the password, which initdb
-// writes as SQL does, and tells of the first refusal alone, wherever in a
-// line it stands.
+// TestRelay passes on what initdb says, but for the password in the one
+// statement that sets it, as text and as the server's parse tree, and tells
+// of the first refusal alone, wherever in a line it stands.
 func TestRelay(t *testing.T) {
 	t.Parallel()
-	const said = "LOG:  ALTER USER \"a\" WITH PASSWORD E'it''s\\\\x';\n" +
-		"it's\\x\n" +
-		"selecting ... divbast-initdb: refused: \"b\": not a command initdb writes\n" +
+	const kept = "selecting ... divbast-initdb: refused: \"b\": not a command initdb writes\n" +
 		"divbast-initdb: refused: \"c\": not a command initdb writes\n" +
 		"no line end"
-	const want = "LOG:  ALTER USER \"a\" WITH PASSWORD E'***';\n" +
-		"***\n" +
-		"selecting ... divbast-initdb: refused: \"b\": not a command initdb writes\n" +
-		"divbast-initdb: refused: \"c\": not a command initdb writes\n" +
-		"no line end"
+	const said = "LOG:  statement: ALTER USER \"a\" WITH PASSWORD E'it''s\\\\x WITH PASSWORD ';\n" +
+		"\t :arg \"it's\\ \\\\x\" \n" + kept
+	const want = "LOG:  statement: ALTER USER \"a\" WITH PASSWORD ***\n\t :arg \"***\n" + kept
 	var log strings.Builder
 	told := 0
-	refused := relay(&log, strings.NewReader(said), `it's\x`, func() { told++ })
+	refused := relay(&log, strings.NewReader(said), func() { told++ })
 	if log.String() != want || !refused || told != 1 {
 		t.Errorf("relay passes on %q, and tells %d times, %v; want %q, once, true", log.String(), told, refused, want)
 	}
-	if relay(&log, strings.NewReader("all is well\n"), "x", func() { told++ }) || told != 1 {
+	if relay(&log, strings.NewReader("all is well\n"), func() { told++ }) || told != 1 {
 		t.Error("relay tells of a refusal where there is none")
 	}
 }

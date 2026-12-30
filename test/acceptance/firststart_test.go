@@ -110,6 +110,7 @@ func TestFirstStartFromFiles(t *testing.T) {
 func TestInitdbArguments(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
+	const logged = "every statement logged"
 	const locale = "SELECT concat_ws(' ', datlocprovider, coalesce(datlocale, datcollate)) FROM pg_database WHERE datname = 'postgres'"
 	for name, a := range map[string]struct{ args, waldir, sql, want string }{
 		"ICU":            {args: "--locale-provider=icu --icu-locale=en-US", sql: locale, want: "i en-US"},
@@ -121,7 +122,7 @@ func TestInitdbArguments(t *testing.T) {
 			want: "32MB 1",
 		},
 		// initdb's own server then logs the statement with the password
-		"every statement logged": {args: "--set log_statement=all", sql: "SHOW log_statement", want: "all"},
+		logged: {args: "--set log_statement=all", sql: "SHOW log_statement", want: "all"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -135,6 +136,9 @@ func TestInitdbArguments(t *testing.T) {
 			harness.Equal(harness.NewChecks(t), a.args, a.want, query(t, c, a.sql))
 			probed(t, c)
 			harness.LogLacks(t, c, "the log has no password", secret)
+			if name == logged {
+				harness.LogContains(t, c, "though initdb logs the statement that sets it", "WITH PASSWORD ***")
+			}
 		})
 	}
 }
@@ -234,14 +238,17 @@ func TestInitFiles(t *testing.T) {
 }
 
 // TestInitFileReadsSecret has an init file give a role a password from a
-// file of its own, which the README shows.
+// file of its own, which the README shows. Another role's is in the init
+// file itself. The log has neither, though the command has the server log
+// every statement.
 func TestInitFileReadsSecret(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
 	const other = "Hw4-other"
-	spec := withFiles(t, onVolume(image, emptyVolume(t, e), volumeRoot), "/run/secrets", map[string]string{"app_password": other + "\n"})
+	spec := withFiles(t, onVolume(image, emptyVolume(t, e), volumeRoot, "-c", "log_statement=all", "-c", "log_min_duration_statement=0"), "/run/secrets", map[string]string{"app_password": other + "\n"})
 	withFiles(t, spec, initFolder, map[string]string{
-		"app.sql": `DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;`,
+		"app.sql":   `DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;`,
+		"plain.sql": "CREATE ROLE plain LOGIN PASSWORD '" + other + "';",
 	})
 	c := startHealthy(t, e, spec)
 	app := login{Host: "/tmp", User: "app", Database: "postgres", Password: other}
@@ -271,16 +278,11 @@ func TestFailingInitFile(t *testing.T) {
 	probed(t, startHealthy(t, e, onShared(image, root, ownedVolume(t, e, image))))
 }
 
-// TestStopDuringFirstStart stops the container while an init file runs.
-// It was never healthy, its exit says that it is not done, and the next
-// start sees that too.
-func TestStopDuringFirstStart(t *testing.T) {
-	t.Parallel()
-	e, image := underTest(t)
-	volume := emptyVolume(t, e)
-	c := start(t, e, withFiles(t, onVolume(image, volume, volumeRoot), initFolder, map[string]string{
-		"x.sql": "SELECT pg_sleep(600);",
-	}))
+// startSleeping starts spec with an init file that runs until the container
+// ends, and returns once it runs.
+func startSleeping(t *testing.T, e harness.Engine, spec *harness.RunSpec) *harness.Container {
+	t.Helper()
+	c := start(t, e, withFiles(t, spec, initFolder, map[string]string{"x.sql": "SELECT pg_sleep(600);"}))
 	inside := superuser
 	inside.Host = "/tmp/first-start"
 	err := harness.Poll(t.Context(), within, every, func(ctx context.Context) error {
@@ -299,6 +301,17 @@ func TestStopDuringFirstStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(harness.WithLog(t.Context(), c, err))
 	}
+	return c
+}
+
+// TestStopDuringFirstStart stops the container while an init file runs.
+// It was never healthy, its exit says that it is not done, and the next
+// start sees that too.
+func TestStopDuringFirstStart(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	volume := emptyVolume(t, e)
+	c := startSleeping(t, e, onVolume(image, volume, volumeRoot))
 	res, err := c.Exec(t.Context(), nil, binary, "health")
 	if err != nil {
 		t.Fatal(err)
@@ -309,6 +322,19 @@ func TestStopDuringFirstStart(t *testing.T) {
 	harness.Equal(checks, "a stop of a first start does not exit 0", 1, exitCode(t, c))
 	harness.LogContains(t, c, "and says why", "stopped before the first start was done")
 	harness.Refuses(t, e, onVolume(image, volume, volumeRoot), 1, "the next start", "the first start on this volume did not finish")
+}
+
+// TestHalfMadeDatabaseElsewhere kills a container in its first start, and
+// starts another on the same database with a volume of its own, where the
+// first one's marker is not. The database's folder has a mark too.
+func TestHalfMadeDatabaseElsewhere(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	shared := ownedVolume(t, e, image)
+	c := startSleeping(t, e, onShared(image, emptyVolume(t, e), shared))
+	signal(t, e, c, "KILL")
+	exitCode(t, c)
+	harness.Refuses(t, e, onShared(image, emptyVolume(t, e), shared), 1, "a second container", "empty "+sharedFolder+"/19/docker, and start again")
 }
 
 // TestTwoFirstStarts starts two containers with a volume each and one
