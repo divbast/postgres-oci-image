@@ -228,6 +228,7 @@ COPY --from=divbast-ci go.mod .ci/go.mod
 # hadolint ignore=DL3022
 COPY --from=divbast-ci supervise/ .ci/supervise/
 COPY cmd/divbast-postgres/ cmd/divbast-postgres/
+COPY internal/ internal/
 RUN CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local \
     go build -trimpath -ldflags="-s -w -X main.major=${PG_MAJOR}" -o /out/divbast-postgres ./cmd/divbast-postgres
 
@@ -266,5 +267,13 @@ LABEL org.opencontainers.image.source="https://github.com/divbast/postgres-oci-i
     io.github.divbast.scan.sboms="/usr/local/share/divbast/sbom.cdx.json"
 
 EXPOSE 5432
+# Exec form: the shell form would need /bin/sh, which the image does not
+# have. health runs pg_isready within its own 8 s, under the 10 s timeout.
+# It passes once the server takes connections: after a kill, not before the
+# server has gone through its write-ahead log. Podman reads no HEALTHCHECK
+# from an image published as an OCI index: its users pass the same array as
+# --health-cmd.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD ["/usr/local/bin/divbast-postgres", "health"]
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/divbast-postgres", "serve"]

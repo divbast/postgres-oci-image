@@ -8,9 +8,9 @@ Linux capabilities, with no new privileges, on a read-only root filesystem
 as a non-root user, with no shell in it.
 
 **The image is not finished, and is not published.** It holds the server,
-its client programs and the contrib extensions, but its command,
-`divbast-postgres`, does not start a server yet: it only prints
-PostgreSQL's version.
+its client programs and the contrib extensions, and starts the server on a
+volume that already holds a database. It cannot make a database on an empty
+volume yet.
 
 ## Container Features
 
@@ -26,6 +26,29 @@ PostgreSQL's version.
 
 `/var/lib/postgresql-wal` is an empty folder for a second volume, for a
 write-ahead log kept apart from the database.
+
+## Running
+
+- **The volume is required.** The container does not start without one at
+  `/var/lib/postgresql`. The volume must belong to uid 65532.
+- **One volume, one container.** The container locks the volume while it
+  runs, and a second one on the same volume does not start.
+- **The command is the server's own arguments**, such as
+  `-c max_connections=42`, with or without the word `postgres` in front.
+- **To stop**, the container sends the server its fast shutdown, which ends
+  every client's session, and waits for it. Give a large database a long
+  stop timeout (`docker stop -t`): the engine kills a container that is not
+  done in 10 seconds unless you say otherwise.
+- **To reload the settings files**, send the container a SIGHUP:
+  `docker kill --signal HUP <container>`.
+- **The health check** passes once the server takes connections. With
+  Podman, pass it yourself:
+  `--health-cmd '["/usr/local/bin/divbast-postgres","health"]'`.
+
+## Upgrading
+
+The image does not start on a database of another major version, and never
+changes one. The steps from one major to the next are not written yet.
 
 ## Base
 

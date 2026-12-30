@@ -6,11 +6,10 @@
 PostgreSQL 19, for general use, in a container image that runs at zero
 Linux capabilities, with no new privileges, on a read-only root filesystem
 as uid 65532, with no shell. The image will be `ghcr.io/divbast/postgres`;
-nothing is published yet. Its command, `divbast-postgres`, prints
-PostgreSQL's version and does nothing else yet: it has no `serve`, which
-the `ENTRYPOINT` names, and no `health`, so the image has no
-`HEALTHCHECK`. The acceptance suite tests `version` alone, and does not
-run divbast/ci's contract suite, which needs a server.
+nothing is published yet. PID 1, `divbast-postgres serve`, starts the
+server on a volume that holds a database, and refuses an empty one: it
+cannot make a database yet, so the acceptance suite makes its own with
+`initdb`. The suite does not run divbast/ci's contract suite yet.
 
 The organisation's settings, rulesets and Renovate wiring live in
 `divbast/infra`.
@@ -102,8 +101,28 @@ checks Docker's signature on each before anything is built:
   `build/check-imports.sh`, which fails when `initdb` stops calling `popen`
   or `system`. The image takes the tree
   from here alone
-- **`launcher`** builds `divbast-postgres`, static, from `cmd/` and
+- **`launcher`** builds `divbast-postgres`, static, from `cmd/`, `internal/` and
   divbast/ci's `supervise`, with `PG_MAJOR` built in
+
+### PID 1
+
+`cmd/divbast-postgres` is PID 1 and the health check, on ci's `supervise`,
+and `internal/volume` looks after the volume. `serve` checks the volume,
+removes the lock files of a server that was killed, and runs the server.
+**It never deletes a database.**
+
+- **The volume's lock is a bare descriptor, never an `*os.File`**: the
+  garbage collector closes a file nothing points to, and the lock goes with
+  it. It is what makes removing `postmaster.pid` safe, so it comes first
+- **Every program PID 1 starts gets its environment from `childEnv`**, never
+  nil, which `supervise` takes for PID 1's own: a password is in that, and
+  `LD_PRELOAD` is for `initdb` alone
+- **SIGINT stops the server, never SIGTERM**, which waits for every client
+  to leave. The bound on a stop is an hour, since the engine's stop timeout
+  is the operator's
+- **`health` passes only once port 5432 is bound**: the server listens on
+  TCP before it makes its socket, which `health` asks (`PostmasterMain` in
+  its `postmaster.c`). divbast/ci's contract suite relies on it
 
 ### The preload library
 

@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+package acceptance
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/divbast/ci/harness"
+)
+
+const (
+	// volumeRoot is where the image wants its volume.
+	volumeRoot = "/var/lib/postgresql"
+	// preload is the library that stands in for the shell under initdb.
+	preload = "/usr/lib/divbast-postgres/divbast-initdb.so"
+	// tmpfsSize is /tmp's size.
+	tmpfsSize = "64m"
+	// within bounds each wait for something that takes well under a second
+	// on an idle machine.
+	within = time.Minute
+	// every is how often a wait looks.
+	every = 200 * time.Millisecond
+)
+
+// onVolume is a run of the image under the contract, with volume mounted at
+// target, and words as the container's command. An empty volume mounts none.
+func onVolume(image, volume, target string, words ...string) *harness.RunSpec {
+	spec := &harness.RunSpec{
+		Image:   image,
+		Network: "none",
+		Confine: harness.Contract(tmpfsSize),
+		Args:    words,
+	}
+	if volume != "" {
+		spec.Mounts = []harness.Mount{{Source: volume, Target: target, Volume: true}}
+	}
+	return spec
+}
+
+// emptyVolume makes a volume, which t's end removes.
+func emptyVolume(t *testing.T, e harness.Engine) string {
+	t.Helper()
+	volume, err := e.Volume(t.Context(), t, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return volume
+}
+
+// database makes a volume with a new database on it, whose superuser
+// postgres needs no password over the socket. It runs initdb itself, since
+// the image cannot make a database yet.
+func database(t *testing.T, e harness.Engine, image string) string {
+	t.Helper()
+	volume := emptyVolume(t, e)
+	spec := onVolume(image, volume, volumeRoot, "--username=postgres", "--auth=trust", "--no-sync")
+	spec.Entrypoint = []string{"initdb"}
+	spec.Env = map[string]string{"LD_PRELOAD": preload}
+	res, err := e.Run(t.Context(), t, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != 0 {
+		t.Fatalf("initdb exited %d: %s%s", res.Code, res.Stdout, res.Stderr)
+	}
+	return volume
+}
+
+// startHealthy starts spec, and returns once the image's own health check
+// passes.
+func startHealthy(t *testing.T, e harness.Engine, spec *harness.RunSpec) *harness.Container {
+	t.Helper()
+	c, err := e.Start(t.Context(), t, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := harness.Poll(t.Context(), within, every, func(ctx context.Context) error { return healthy(ctx, c) }); err != nil {
+		t.Fatal(harness.WithLog(t.Context(), c, err))
+	}
+	return c
+}
+
+// healthy returns nil when c's health check passes, and an error to try
+// again after while it does not and c runs.
+func healthy(ctx context.Context, c *harness.Container) error {
+	now, err := c.Inspect(ctx)
+	if err != nil {
+		return err
+	}
+	if !now.State.Running {
+		return fmt.Errorf("the container stopped, with exit status %d", now.State.ExitCode)
+	}
+	res, err := c.Exec(ctx, nil, binary, "health")
+	if err != nil {
+		return err
+	}
+	if res.Code != 0 {
+		return harness.NotYet(fmt.Errorf("health exited %d: %s", res.Code, res.Stderr))
+	}
+	return nil
+}
+
+// ask runs sql in c with psql, and returns what it answers.
+func ask(ctx context.Context, c *harness.Container, sql string) (string, error) {
+	res, err := c.Exec(ctx, nil, "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-c", sql)
+	if err != nil {
+		return "", err
+	}
+	if res.Code != 0 {
+		return "", fmt.Errorf("psql exited %d on %q: %s", res.Code, sql, res.Stderr)
+	}
+	return strings.TrimSpace(string(res.Stdout)), nil
+}
+
+// query is ask, which must answer.
+func query(t *testing.T, c *harness.Container, sql string) string {
+	t.Helper()
+	answer, err := ask(t.Context(), c, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return answer
+}
+
+// until waits for sql to answer want.
+func until(t *testing.T, c *harness.Container, sql, want string) {
+	t.Helper()
+	err := harness.Poll(t.Context(), within, every, func(ctx context.Context) error {
+		answer, err := ask(ctx, c, sql)
+		if err == nil && answer != want {
+			err = harness.NotYet(fmt.Errorf("%q answers %q, want %q", sql, answer, want))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(harness.WithLog(t.Context(), c, err))
+	}
+}
+
+// signal sends the signal name to PID 1 of c.
+func signal(t *testing.T, e harness.Engine, c *harness.Container, name string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), e.Name(), "kill", "--signal", name, c.ID) //nolint:gosec // G204: the engine ENGINE names, and a container the test started
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s kill --signal %s: %v: %s", e.Name(), name, err, out)
+	}
+}
+
+// exitCode waits for c to stop, and returns its exit status.
+func exitCode(t *testing.T, c *harness.Container) int {
+	t.Helper()
+	code, err := c.WaitExit(t.Context(), within)
+	if err != nil {
+		t.Fatal(harness.WithLog(t.Context(), c, err))
+	}
+	return code
+}
+
+// TestNoVolume refuses to start where the database would be lost with the
+// container, and tells an operator who mounted the volume where older
+// images had it.
+func TestNoVolume(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	harness.Refuses(t, e, onVolume(image, "", ""), 1, "with no volume", "mount a volume at "+volumeRoot)
+	harness.Refuses(t, e, onVolume(image, emptyVolume(t, e), volumeRoot+"/data"), 1,
+		"with a volume at the old path", "the volume is mounted at "+volumeRoot+"/data")
+}
+
+// TestCommand gives the server the container's command, with the word
+// postgres in front or without it.
+func TestCommand(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	for name, words := range map[string][]string{
+		"with postgres":    {"postgres", "-c", "max_connections=42"},
+		"without postgres": {"-c", "max_connections=42"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := startHealthy(t, e, onVolume(image, database(t, e, image), volumeRoot, words...))
+			harness.Equal(harness.NewChecks(t), "max_connections is the command's", "42", query(t, c, "SHOW max_connections"))
+		})
+	}
+}
+
+// TestServerEnvironment looks into the server's own environment for the
+// two things PID 1 keeps from it: the image's settings, and the library
+// made for initdb.
+func TestServerEnvironment(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	spec := onVolume(image, database(t, e, image), volumeRoot)
+	spec.Env = map[string]string{"POSTGRES_PASSWORD": "acceptance-password", "LD_PRELOAD": preload}
+	c := startHealthy(t, e, spec)
+	pid := query(t, c, "SELECT split_part(pg_read_file('postmaster.pid'), E'\\n', 1)")
+	environ := query(t, c, "SELECT encode(pg_read_binary_file('/proc/"+pid+"/environ', 0, 100000), 'escape')")
+	harness.Contains(t, "the server has PID 1's environment", "PGDATA=", environ)
+	harness.Lacks(t, "the server has no password", "POSTGRES_", environ)
+	harness.Lacks(t, "the server has no library of initdb's", "LD_PRELOAD", environ)
+}
+
+// TestReload changes a setting in its file, and sends the container the
+// SIGHUP that has the server read it.
+func TestReload(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	c := startHealthy(t, e, onVolume(image, database(t, e, image), volumeRoot))
+	query(t, c, "ALTER SYSTEM SET work_mem = '5MB'")
+	harness.Equal(harness.NewChecks(t), "the file alone changes nothing", "4MB", query(t, c, "SHOW work_mem"))
+	signal(t, e, c, "HUP")
+	until(t, c, "SHOW work_mem", "5MB")
+}
+
+// TestStopWithIdleClient stops the container while a client that would
+// never leave by itself is connected.
+func TestStopWithIdleClient(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	c := startHealthy(t, e, onVolume(image, database(t, e, image), volumeRoot))
+	client := exec.CommandContext(t.Context(), e.Name(), //nolint:gosec // G204: the engine ENGINE names, and a container the test started
+		"exec", "-i", "-e", "PGAPPNAME=idle-client", c.ID, "psql", "-X", "-U", "postgres")
+	// psql waits for a line on its stdin for as long as this is open
+	stdin, err := client.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	until(t, c, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'idle-client' AND state = 'idle'", "1")
+	signal(t, e, c, "TERM")
+	harness.Equal(harness.NewChecks(t), "a stop with an idle client exits 0", 0, exitCode(t, c))
+	_ = stdin.Close()
+	_ = client.Wait() // its container is gone, so it can only fail
+}
+
+// TestStaleLockFile starts on a volume whose last container was killed, and
+// whose lock file names a process ID that a thread of the new container's
+// PID 1 has. PostgreSQL takes that thread for a server that still runs.
+// The ID is one PID 1's threads had in the first container; both start the
+// same way, so they have the same ones.
+func TestStaleLockFile(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	volume := database(t, e, image)
+	c := startHealthy(t, e, onVolume(image, volume, volumeRoot))
+	thread := query(t, c, "SELECT min(id::int) FROM pg_ls_dir('/proc/1/task') AS id WHERE id::int > 1")
+	lock := query(t, c, "SHOW data_directory") + "/postmaster.pid"
+	query(t, c, "COPY (SELECT "+thread+") TO '"+lock+"'")
+	signal(t, e, c, "KILL")
+	exitCode(t, c)
+
+	c = startHealthy(t, e, onVolume(image, volume, volumeRoot))
+	harness.Equal(harness.NewChecks(t), "the server answers", "1", query(t, c, "SELECT 1"))
+}
+
+// TestOneContainerPerVolume gives one volume to three containers. The
+// second is refused while the first runs, and does it no harm; the third
+// starts once the first was killed.
+func TestOneContainerPerVolume(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	volume := database(t, e, image)
+	checks := harness.NewChecks(t)
+	first := startHealthy(t, e, onVolume(image, volume, volumeRoot))
+	harness.Refuses(t, e, onVolume(image, volume, volumeRoot), 1, "a second container", "another container is using this volume")
+	harness.Equal(checks, "the first still answers", "1", query(t, first, "SELECT 1"))
+	signal(t, e, first, "KILL")
+	exitCode(t, first)
+	third := startHealthy(t, e, onVolume(image, volume, volumeRoot))
+	harness.Equal(checks, "a third answers once the first was killed", "1", query(t, third, "SELECT 1"))
+}
