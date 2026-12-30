@@ -61,6 +61,21 @@ func TestOpen(t *testing.T) {
 	}
 }
 
+// TestLockData takes the lock of a database once, whichever volume each of
+// its users has open, and holds it as Open holds a volume's.
+func TestLockData(t *testing.T) {
+	t.Parallel()
+	pgdata := t.TempDir()
+	write(t, filepath.Join(pgdata, "PG_VERSION"), "19\n")
+	if err := open(t).LockData(pgdata); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		wantError(t, open(t).LockData(pgdata), "another container is using this database", pgdata)
+		runtime.GC()
+	}
+}
+
 // TestOpenNotWritable refuses a volume the image's user cannot write to,
 // whether it holds the lock's file already or not.
 func TestOpenNotWritable(t *testing.T) {
@@ -136,6 +151,31 @@ func TestCheck(t *testing.T) {
 			}
 			wantError(t, err, c.want...)
 		})
+	}
+}
+
+// TestCheckLinks finds a database behind a symbolic link to its folder, and
+// passes over a link that leads nowhere.
+func TestCheckLinks(t *testing.T) {
+	t.Parallel()
+	v, elsewhere := open(t), t.TempDir()
+	write(t, filepath.Join(elsewhere, "PG_VERSION"), "18\n")
+	for _, c := range []struct {
+		link, target string
+		first        bool
+		want         []string
+	}{
+		{"a", filepath.Join(elsewhere, "gone"), true, nil},
+		{"b", elsewhere, false, []string{"/b holds", "PostgreSQL 18"}},
+	} {
+		if err := os.Symlink(c.target, filepath.Join(v.root, c.link)); err != nil {
+			t.Fatal(err)
+		}
+		first, err := v.Check(v.root+"/"+data, major)
+		if first != c.first {
+			t.Errorf("with a link to %s, first is %v, want %v", c.target, first, c.first)
+		}
+		wantError(t, err, c.want...)
 	}
 }
 

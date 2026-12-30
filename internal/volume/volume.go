@@ -76,27 +76,51 @@ func Mounted(root string, mountinfo io.Reader) error {
 
 // Open takes the volume at root for this process, or returns an error when
 // another container has it, or uid cannot write to it. The kernel gives the
-// volume up when the process ends, however it ends.
+// volume up when this process and all it has started have ended, however
+// they end.
 func Open(root string) (*Volume, error) {
 	const readWriteEnter = 0o7
 	if err := syscall.Access(root, readWriteEnter); err != nil {
 		return nil, fmt.Errorf("%s is not writable by uid %d, which must own the volume: %w", root, uid, err)
 	}
-	name := filepath.Join(root, lockName)
+	if err := lock(filepath.Join(root, lockName), syscall.O_CREAT, "volume"); err != nil {
+		return nil, err
+	}
+	return &Volume{root: root}, nil
+}
+
+// LockData takes the database in pgdata as Open takes the volume, and is
+// called before anything in pgdata changes. The volume's own lock is not
+// enough: a database on a volume of its own, or in a part of one, can be
+// mounted inside two others, each with a lock of its own.
+func (*Volume) LockData(pgdata string) error {
+	// The one file that every database has, and that PostgreSQL never
+	// writes again
+	return lock(filepath.Join(pgdata, versionName), 0, "database")
+}
+
+// lock takes the lock on the file name, which it opens with flags too, and
+// holds it for good. what is what the lock stands for.
+func lock(name string, flags int, what string) error {
 	// A bare descriptor, never closed: the garbage collector closes an
-	// [os.File] nothing points to any more, and the lock would go with it
-	fd, err := syscall.Open(name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
+	// [os.File] nothing points to any more, and the lock would go with it.
+	// It is not close-on-exec, so the server and all its processes have it
+	// too. When PID 1 is killed, the kernel closes its files first and ends
+	// the container's other processes after, and until the last of them is
+	// gone they can still write. Open for writing too, which NFS wants for
+	// a lock that is not shared
+	fd, err := syscall.Open(name, syscall.O_RDWR|flags, 0o600)
 	if err != nil {
-		return nil, fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
+		return fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = syscall.Close(fd)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("another container is using this volume, by its lock on %s: a database has one server, so stop that one first", name)
+			return fmt.Errorf("another container is using this %s, by its lock on %s: a database has one server, so stop that one first", what, name)
 		}
-		return nil, fmt.Errorf("locking %s: %w", name, err)
+		return fmt.Errorf("locking %s: %w", name, err)
 	}
-	return &Volume{root: root}, nil
+	return nil
 }
 
 // Check reports whether the volume is to get its first start, as one with
@@ -146,7 +170,7 @@ func (v *Volume) checkMarker() error {
 	}
 	var m marker
 	if err = json.Unmarshal(text, &m); err != nil {
-		return fmt.Errorf("reading %s: %w", name, err)
+		return fmt.Errorf("%s cannot be read, so the first start on this volume may not have finished: empty the volume, or put a backup on it: %w", name, err)
 	}
 	entries, err := os.ReadDir(m.Data)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -201,8 +225,9 @@ func (v *Volume) Unmark() error {
 // RemoveStaleLocks removes the two lock files a server that was killed
 // leaves: its process ID in pgdata, and its socket's in socketDir. A new
 // container has process IDs of its own, so the ID in either can be another
-// process's by now, and PostgreSQL would not start. It is called with the
-// volume open and no server started, so no server can be using them.
+// process's by now, and PostgreSQL would not start. It is called once
+// LockData has taken pgdata, and with no server started, so no server that
+// the lock reaches is using them.
 func RemoveStaleLocks(pgdata, socketDir string) error {
 	for _, name := range []string{
 		filepath.Join(pgdata, "postmaster.pid"),
@@ -216,8 +241,9 @@ func RemoveStaleLocks(pgdata, socketDir string) error {
 }
 
 // find looks for a database in dir and up to depth folders below it, and
-// returns the first folder that holds one, with its major. A folder it
-// cannot read is an error, since a database may be in it.
+// returns the first folder that holds one, with its major. It follows a
+// symbolic link to a folder. A folder it cannot read is an error, since a
+// database may be in it.
 func find(dir string, depth int) (folder, major string, err error) {
 	major, err = version(dir)
 	if err != nil || major != "" {
@@ -232,10 +258,20 @@ func find(dir string, depth int) (folder, major string, err error) {
 	}
 	for _, e := range entries {
 		// A new ext4 disk has lost+found, which is root's alone
-		if !e.IsDir() || e.Name() == "lost+found" {
+		if e.Name() == "lost+found" {
 			continue
 		}
-		folder, major, err = find(filepath.Join(dir, e.Name()), depth-1)
+		name := filepath.Join(dir, e.Name())
+		info, err := os.Stat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // a link that leads nowhere
+		} else if err != nil {
+			return "", "", fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+		}
+		if !info.IsDir() {
+			continue
+		}
+		folder, major, err = find(name, depth-1)
 		if err != nil || major != "" {
 			return folder, major, err
 		}
