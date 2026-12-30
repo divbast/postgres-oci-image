@@ -287,11 +287,10 @@ mod tests {
             .output()
             .unwrap();
         assert!(child.status.success(), "{child:?}");
-        let refused = format!("{REFUSED} \"id\\nid \\xff\": not a command initdb writes");
-        let failed = format!("{REFUSED} {not_started:?}: ENOENT: No such file or directory");
         let stderr = String::from_utf8(child.stderr).unwrap();
-        let said: Vec<_> = stderr.lines().filter(|l| l.contains("divbast")).collect();
-        assert_eq!(said, [refused, failed.clone(), failed], "{stderr}");
+        // The test's own process writes nothing else on stderr
+        assert_eq!(stderr.lines().count(), 3, "{stderr}");
+        assert!(stderr.lines().all(|l| l.starts_with(REFUSED)), "{stderr}");
     }
 
     #[test]

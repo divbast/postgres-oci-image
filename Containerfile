@@ -252,15 +252,17 @@ ENV PATH=/usr/lib/postgresql/${PG_MAJOR}/bin:/usr/local/bin:/usr/bin \
 # Rust standard libraries and the crates the two binaries are built from;
 # and each added package's, as its own copyright file gives them for the
 # programs, libraries and data it ships. Terms of its packaging, tests and
-# build scripts are not among them. libselinux1, whose file says public
-# domain, and libxslt1.1, whose file names no licence, have no id here.
+# build scripts are not among them. Terms with no SPDX id are left out:
+# libselinux1's, whose file says public domain, libxslt1.1's, whose file
+# names no licence, and notices for single source files in the krb5
+# libraries, libldap2, libsasl2-2 and libgcrypt20.
 # Which file carries which licence is in /usr/share/doc/<package>/copyright.
 # The SBOM label is what ci's scan reads.
 LABEL org.opencontainers.image.source="https://github.com/divbast/postgres-oci-image" \
     org.opencontainers.image.url="https://github.com/divbast/postgres-oci-image" \
     org.opencontainers.image.title="postgres" \
     org.opencontainers.image.description="PostgreSQL, from Docker Hardened Images' packages, with no shell" \
-    org.opencontainers.image.licenses="BSD-2-Clause AND PostgreSQL AND 0BSD AND Apache-2.0 AND BSD-3-Clause AND BSD-3-Clause-Attribution AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND ISC AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND MIT AND OLDAP-2.8 AND Sleepycat AND X11-distribute-modifications-variant AND Zlib AND (BSD-3-Clause OR GPL-1.0-or-later) AND (BSD-3-Clause OR GPL-2.0-only) AND (BSD-3-Clause WITH PCRE2-exception) AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (MIT OR Apache-2.0)" \
+    org.opencontainers.image.licenses="BSD-2-Clause AND PostgreSQL AND 0BSD AND Apache-2.0 AND BSD-3-Clause AND BSD-3-Clause-Attribution AND BSD-4-Clause-UC AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND ISC AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND MIT AND OLDAP-2.8 AND Sleepycat AND X11-distribute-modifications-variant AND Zlib AND (BSD-3-Clause OR GPL-1.0-or-later) AND (BSD-3-Clause OR GPL-2.0-only) AND (BSD-3-Clause WITH PCRE2-exception) AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (MIT OR Apache-2.0)" \
     io.github.divbast.scan.sboms="/usr/local/share/divbast/sbom.cdx.json"
 
 EXPOSE 5432

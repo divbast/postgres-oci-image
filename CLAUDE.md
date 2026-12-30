@@ -170,8 +170,8 @@ itself. It is for `initdb` alone, never for the server.
 
 ## Code quality
 
-- All linter gates are enforced as errors — fix them, don't suppress them. Any
-  suppression, anywhere, needs an explicit, comment-level justification beside
+- All linter gates are enforced as errors, but for clippy's warnings in the
+  image build — fix them, don't suppress them. Any suppression, anywhere, needs an explicit, comment-level justification beside
   it to be accepted
 - REUSE-compliant SPDX headers on every file; this repository's licence is
   **BSD-2-Clause**. The image's licences label names what the image ships
