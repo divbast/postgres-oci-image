@@ -111,14 +111,15 @@ password from a file, use the server's own function:
 
 The container refuses the database such a start has left, and names its
 folder. It refuses a good one too, if you emptied the folder by hand and
-restored a backup there before the next start: it cannot tell the two apart.
-**So do not empty the folder if you have restored a database to it.**
+restored a backup there before the next start, or if a container with another
+volume made a database there since: it cannot tell them apart. **So do not
+empty the folder if you have restored or made a database in it.**
 
 The image has no shell, so both ways take another container. Stop the
 database's container first. These lines are for the default `PGDATA`; put your
 volume's name in.
 
-- **You have restored a database there:** move it to a new folder, and set
+- **You have restored or made a database there:** move it to a new folder, and set
   `PGDATA` to that, here `/var/lib/postgresql/19/restored`:
 
       docker run --rm --user 65532:65532 --volume <volume>:/v docker.io/library/busybox sh -c 'umask 077 && mkdir /v/19/restored && mv /v/19/docker/* /v/19/restored && rmdir /v/19/docker'

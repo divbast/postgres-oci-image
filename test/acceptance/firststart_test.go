@@ -259,9 +259,9 @@ func TestInitFileReadsSecret(t *testing.T) {
 }
 
 // halfMade is in the refusal of a database on sharedFolder whose first start
-// did not finish. A database restored there gets the same line, so what
+// did not finish. A database restored or made there gets the same line, so what
 // keeps that one comes before what deletes it.
-const halfMade = "If you have restored a database to " + sharedFolder + "/19/docker since, do not empty it:"
+const halfMade = "If you have restored or made a database in " + sharedFolder + "/19/docker since, do not empty it:"
 
 // TestFailingInitFile leaves a database that is not whole, which no later
 // start takes for one that is. The refusal names the folder to empty, and

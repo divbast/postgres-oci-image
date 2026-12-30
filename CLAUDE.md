@@ -167,9 +167,11 @@ files; and last, the marks' removal.
   backup restored there next is a whole database
 - **No line may have an operator delete a database that is whole.** A backup
   restored into a folder emptied by hand, with no start in between, still
-  finds the marks, and nothing tells it from a half-made one. So the refusal
-  says first how to keep a restored database, and only then what to empty,
-  and the README has a command for each
+  finds the marks, and one that a container with another root volume made
+  there finds the first one's marker file. Nothing tells either from a
+  half-made one. So the refusal says first how to keep such a database, and
+  only then what to empty, and the README has a command for each. One that
+  a container is running is refused by its lock, before the marks count
 - **The first start's server never listens where `health` looks**: a client
   that waits for a healthy container would connect, and be cut off
 - **`--pgdata` is `initdb`'s last argument**, after the operator's own, so

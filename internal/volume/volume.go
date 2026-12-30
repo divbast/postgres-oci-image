@@ -215,7 +215,7 @@ func (v *Volume) checkMarker(pgdata string) error {
 	var m marker
 	if err = json.Unmarshal(text, &m); err != nil {
 		return fmt.Errorf("%s cannot be read, so the first start may not have finished. "+
-			"If you have restored a database to %s since, or know that the one there is whole, remove %s alone. "+
+			"If you have restored or made a database in %s since, or know that the one there is whole, remove %s alone. "+
 			"If not, remove it and empty %s: %s: %w", name, pgdata, name, pgdata, restored, err)
 	}
 	empty, err := clean(m.Data)
@@ -234,24 +234,21 @@ func (v *Volume) checkMarker(pgdata string) error {
 
 // clean reports whether the folder pgdata is empty or gone. It takes the
 // mark off an empty one: a database that is put there next is not the first
-// start's, and must not pass for half made. Another container's first start
-// marks the folder while it is still empty, so clean takes the folder's
-// lock to look into a marked one, and gives it up again.
+// start's, and must not pass for half made. It takes the folder's lock to
+// look, and gives it up again: another container's first start marks the
+// folder while it is still empty, and a database another container runs is
+// whole, whatever the marker in this volume's root says.
 func clean(pgdata string) (empty bool, err error) {
-	marked, err := hasMark(pgdata)
-	if err != nil {
+	fd, err := lock(pgdata, syscall.O_RDONLY|syscall.O_DIRECTORY, "database")
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	} else if err != nil {
 		return false, err
 	}
-	if marked {
-		fd, lockErr := lock(pgdata, syscall.O_RDONLY|syscall.O_DIRECTORY, "database")
-		if lockErr != nil {
-			return false, lockErr
-		}
-		defer func() { _ = syscall.Close(fd) }()
-	}
+	defer func() { _ = syscall.Close(fd) }()
 	empty, err = isEmpty(pgdata)
-	if err != nil || !empty || !marked {
-		return empty, err
+	if err != nil || !empty {
+		return false, err
 	}
 	return true, takeOff(pgdata)
 }
@@ -358,11 +355,12 @@ func (*Volume) CheckWhole(pgdata string) error {
 // unfinished is the refusal of the database in pgdata when a first start
 // there did not finish. folders are those to empty. Nothing tells the first
 // start's database from one that was restored after the folder was emptied,
-// with no start in between: so the line says what keeps that one, before it
+// with no start in between, or that a container with another root volume
+// made there: so the line says what keeps that one, before it
 // says to empty anything.
 func unfinished(pgdata, folders string) error {
 	return fmt.Errorf("the first start on this volume did not finish, and the database it left is not whole. "+
-		"If you have restored a database to %s since, do not empty it: move all that is in it to a new folder beside it, and set PGDATA to that one. "+
+		"If you have restored or made a database in %s since, do not empty it: move all that is in it to a new folder beside it, and set PGDATA to that one. "+
 		"If not, empty %s, and start again: %s", pgdata, folders, restored)
 }
 

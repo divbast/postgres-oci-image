@@ -238,7 +238,7 @@ func TestMarker(t *testing.T) {
 			v := open(t)
 			pgdata := v.root + "/" + data
 			marker := filepath.Join(v.root, ".divbast-first-start")
-			if err := v.NewFolder(pgdata); err != nil {
+			if err := os.MkdirAll(pgdata, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := v.Mark(pgdata, wal); err != nil {
@@ -247,10 +247,16 @@ func TestMarker(t *testing.T) {
 			// As initdb leaves it when it is cut short
 			write(t, filepath.Join(pgdata, "PG_VERSION"), "19\n")
 			_, err := v.Check(pgdata, major)
-			wantError(t, err, "restored a database to "+pgdata+" since, do not empty it", "empty "+pgdata, wal)
+			wantError(t, err, "restored or made a database in "+pgdata+" since, do not empty it", "empty "+pgdata, wal)
 			if _, err = os.Stat(marker); err != nil {
 				t.Errorf("a refusal took the marker away: %v", err)
 			}
+			// One that another container runs is not spoken of as one to empty
+			if err = open(t).LockFolder(pgdata); err != nil {
+				t.Fatal(err)
+			}
+			_, err = v.Check(pgdata, major)
+			wantError(t, err, "another container is using this database", pgdata)
 
 			if err = os.RemoveAll(pgdata); err != nil {
 				t.Fatal(err)
@@ -278,7 +284,7 @@ func TestMarkerUnreadable(t *testing.T) {
 	write(t, marker, "{")
 	pgdata := v.root + "/" + data
 	_, err := v.Check(pgdata, major)
-	wantError(t, err, marker, "restored a database to "+pgdata+" since", "empty "+pgdata)
+	wantError(t, err, marker, "restored or made a database in "+pgdata+" since", "empty "+pgdata)
 }
 
 // TestMarkerMoved does what the refusal says keeps a restored database: it
@@ -337,6 +343,10 @@ func TestUnmarkEmpty(t *testing.T) {
 		_, err := os.Stat(filepath.Join(v.root, ".divbast-first-start"))
 		if gone := errors.Is(err, fs.ErrNotExist); gone != (left == "") {
 			t.Errorf("with %q left, the marker is gone: %v", left, gone)
+		}
+		// Shows nothing on a Mac, where a folder never has a mark
+		if marked, err := hasMark(pgdata); err != nil || marked && left == "" {
+			t.Errorf("with %q left, the folder has a mark: %v, %v", left, marked, err)
 		}
 	}
 }
