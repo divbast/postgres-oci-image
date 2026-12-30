@@ -59,7 +59,9 @@ RUN apt-locked download closure /tmp/debs; \
 # entries. A library loaded only at run time, with dlopen, is not seen, and
 # neither is a data file, so their packages are named: OpenSSL's legacy
 # provider, SASL's module for its own password file, readline's key
-# bindings and the audit library's settings. PostgreSQL's just-in-time
+# bindings and the audit library's settings. readline reads its bindings
+# from /etc/inputrc, where the package's maintainer script would copy them,
+# so this stage does. PostgreSQL's just-in-time
 # compiler does not ship: with llvmjit.so gone, LLVM and what only LLVM
 # loads are dropped by themselves, whatever version they are, and the
 # bitcode the compiler reads goes too. PostgreSQL runs every query without
@@ -72,12 +74,13 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG PG_MAJOR
 COPY --from=runtime / /check/
 COPY build/prune.sh /usr/local/bin/prune
-RUN while read -r f; do \
+RUN find /out ! -type d -printf '%P\n' >/tmp/added; \
+    while read -r f; do \
         if [[ -e "/check/${f}" || -L "/check/${f}" ]]; then \
             echo "ERROR: the packages would replace the runtime's own /${f}" >&2; \
             exit 1; \
         fi; \
-    done < <(find /out ! -type d -printf '%P\n'); \
+    done </tmp/added; \
     lib="/usr/lib/postgresql/${PG_MAJOR}/lib"; \
     rm -rf "/out${lib}/bitcode" "/out${lib}/llvmjit_types.bc"; \
     cp -a /out/. /check/; \
@@ -85,8 +88,9 @@ RUN while read -r f; do \
     prune /check /out /lists -x "${lib}/llvmjit.so" \
         "postgresql-${PG_MAJOR}" "postgresql-client-${PG_MAJOR}" \
         openssl-provider-legacy libsasl2-modules-db readline-common libaudit-common; \
+    install -D -m 0644 /out/usr/share/readline/inputrc /out/etc/inputrc; \
     find /out ! -type l -perm /6000 -exec chmod ug-s {} +; \
-    rm -rf /check
+    rm -rf /check /tmp/added
 
 # The locales glibc's functions use, which the runtime has none of. initdb
 # has the server list them with locale -a, so /usr/bin/locale ships: it and
@@ -120,8 +124,13 @@ RUN apt-locked install locale; \
 # Cargo.lock's hashes, and all else runs with no network: the format and
 # lint gates, its test, the build, for the server's path under PG_MAJOR,
 # and check-library.sh, which holds it to the hardening and to the three
-# functions it exports. No scanner sees the crates linked into it, so an
-# SBOM names each at Cargo.lock's version, less those only a build runs.
+# functions it exports. Clippy fails the build on what it denies by default
+# alone: a lint that is new in a new Rust only warns, and holds no update
+# back. No scanner sees what is linked into the library, so an SBOM names
+# each crate at Cargo.lock's version, less those only a build runs, and the
+# build fails when one of cargo tree's lines is not read. Rust's standard
+# library is linked in too, and is not listed, as Cargo.lock has no entry
+# for it: its version is this stage's Rust.
 FROM dhi.io/rust:1.101.0-debian13-dev@sha256:85605c9b663965d71e4309ac4c31ff84363f3c1f10d6f939cc5757c86692db5d AS library
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG PG_MAJOR
@@ -131,14 +140,20 @@ RUN cargo fetch --locked
 COPY build/check-library.sh /usr/local/bin/check-library
 RUN --network=none export PG_MAJOR; \
     cargo fmt --check; \
-    cargo clippy --locked --all-targets -- -D warnings; \
+    cargo clippy --locked --all-targets; \
     cargo test --locked; \
     cargo build --release --locked; \
     install -D -m 0755 target/release/libdivbast_initdb.so /out/usr/lib/divbast-postgres/divbast-initdb.so; \
     check-library /out/usr/lib/divbast-postgres/divbast-initdb.so; \
-    cargo tree --locked --edges normal --prefix none --format '{p}' | sort -u \
-        | sed -n 's|^\([^ ]*\) v\([^ ]*\)$|{"type": "library", "name": "\1", "version": "\2", "purl": "pkg:cargo/\1@\2"}|p' >/tmp/crates; \
-    grep -q '"libc"' /tmp/crates; \
+    cargo tree --locked --edges normal --no-dedupe --prefix none --format '{p}' | sort -u >/tmp/linked; \
+    sed -n 's|^\([^ ]*\) v\([^ ]*\)$|{"type": "library", "name": "\1", "version": "\2", "purl": "pkg:cargo/\1@\2"}|p' /tmp/linked >/tmp/crates; \
+    linked=$(($(wc -l </tmp/linked) - 1)); \
+    listed=$(wc -l </tmp/crates); \
+    if ((linked < 1 || listed != linked)); then \
+        echo "ERROR: the SBOM would list ${listed} of the ${linked} crates linked into the library:" >&2; \
+        cat /tmp/linked >&2; \
+        exit 1; \
+    fi; \
     install -d /out/usr/local/share/divbast; \
     printf '{"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": [\n%s\n]}\n' \
         "$(sed '$!s/$/,/' /tmp/crates)" >/out/usr/local/share/divbast/sbom.cdx.json; \
@@ -147,8 +162,9 @@ RUN --network=none export PG_MAJOR; \
 # Every ELF file the image adds to the runtime, the contrib extensions'
 # libraries among them, traced by the runtime's own loader in a chroot of
 # the image's tree, finds every library it needs, so a missing one fails
-# the build and not a user's query; and initdb still calls the functions
-# divbast-initdb.so stands in for. The image takes /out from here, so
+# the build and not a user's query, as does a trace that found no file to
+# check; no file in the tree is setuid or setgid; and initdb still calls the
+# functions divbast-initdb.so stands in for. The image takes /out from here, so
 # nothing ships unchecked. The two folders for volumes are empty, and
 # belong to the image's user, from which a new named volume takes its
 # owner.
@@ -167,6 +183,7 @@ RUN bin="/check/usr/lib/postgresql/${PG_MAJOR}/bin"; \
     printf '\177ELF' >/tmp/elf; \
     files=0; \
     : >/tmp/missing; \
+    find /out -type f -printf '%P\0' >/tmp/added; \
     while IFS= read -r -d '' f; do \
         cmp -s -n 4 "/check/${f}" /tmp/elf || continue; \
         dynamic=$(readelf -d "/check/${f}" 2>/dev/null || true); \
@@ -177,14 +194,23 @@ RUN bin="/check/usr/lib/postgresql/${PG_MAJOR}/bin"; \
             sed "s|^|/${f}: |" /tmp/list >>/tmp/missing; \
         fi; \
         grep 'not found' /tmp/list | sed "s|^|/${f}: |" >>/tmp/missing || true; \
-    done < <(find /out -type f -printf '%P\0'); \
+    done </tmp/added; \
     if [[ -s /tmp/missing ]]; then \
         sort -u /tmp/missing >&2; \
         echo "ERROR: these files need libraries the image does not ship" >&2; \
         exit 1; \
     fi; \
+    if ((files == 0)); then \
+        echo "ERROR: no ELF file that names a library was found, so nothing was checked" >&2; \
+        exit 1; \
+    fi; \
     echo "${files} ELF files find every library they need"; \
-    rm -rf /check /tmp/elf /tmp/list /tmp/missing; \
+    find /check -xdev ! -type l -perm /6000 -printf '/%P\n' >/tmp/setid; \
+    if [[ -s /tmp/setid ]]; then \
+        sed 's/^/ERROR: setuid or setgid: /' /tmp/setid >&2; \
+        exit 1; \
+    fi; \
+    rm -rf /check /tmp/added /tmp/elf /tmp/list /tmp/missing /tmp/setid; \
     install -d -m 0700 /volumes/postgresql /volumes/postgresql-wal
 
 # divbast-postgres, the image's own command, from this repository's Go
@@ -221,11 +247,20 @@ ENV PATH=/usr/lib/postgresql/${PG_MAJOR}/bin:/usr/local/bin:/usr/bin \
     PGHOST=/tmp \
     PGDATA=/var/lib/postgresql/${PG_MAJOR}/docker
 
+# The licences of what the image ships beyond its base, by SPDX id: this
+# repository's and divbast/ci's supervise's (BSD-2-Clause), with the Go and
+# Rust standard libraries and the crates the two binaries are built from;
+# and each added package's, as its own copyright file gives them for the
+# programs, libraries and data it ships. Terms of its packaging, tests and
+# build scripts are not among them. libselinux1, whose file says public
+# domain, and libxslt1.1, whose file names no licence, have no id here.
+# Which file carries which licence is in /usr/share/doc/<package>/copyright.
+# The SBOM label is what ci's scan reads.
 LABEL org.opencontainers.image.source="https://github.com/divbast/postgres-oci-image" \
     org.opencontainers.image.url="https://github.com/divbast/postgres-oci-image" \
     org.opencontainers.image.title="postgres" \
     org.opencontainers.image.description="PostgreSQL, from Docker Hardened Images' packages, with no shell" \
-    org.opencontainers.image.licenses="BSD-2-Clause" \
+    org.opencontainers.image.licenses="BSD-2-Clause AND PostgreSQL AND 0BSD AND Apache-2.0 AND BSD-3-Clause AND BSD-3-Clause-Attribution AND GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND ISC AND LGPL-2.0-or-later AND LGPL-2.1-only AND LGPL-2.1-or-later AND MIT AND OLDAP-2.8 AND Sleepycat AND X11-distribute-modifications-variant AND Zlib AND (BSD-3-Clause OR GPL-1.0-or-later) AND (BSD-3-Clause OR GPL-2.0-only) AND (BSD-3-Clause WITH PCRE2-exception) AND (GPL-3.0-or-later WITH GCC-exception-3.1) AND (MIT OR Apache-2.0)" \
     io.github.divbast.scan.sboms="/usr/local/share/divbast/sbom.cdx.json"
 
 EXPOSE 5432

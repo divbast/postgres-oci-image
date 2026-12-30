@@ -95,10 +95,12 @@ checks Docker's signature on each before anything is built:
   crates' fetch. `build/check-library.sh` holds it to the hardening and to
   its three exported functions. Its SBOM, which the
   `io.github.divbast.scan.sboms` label names, lists the crates, since no
-  scanner sees them
+  scanner sees them. A warning of clippy's does not fail the build, so that
+  a new lint holds no Rust update back: fix it when you see one
 - **`libcheck`** puts the tree together, traces every ELF file with the
-  runtime's loader, and runs `build/check-imports.sh`, which fails when
-  `initdb` stops calling `popen` or `system`. The image takes the tree
+  runtime's loader, fails on a setuid or setgid file, and runs
+  `build/check-imports.sh`, which fails when `initdb` stops calling `popen`
+  or `system`. The image takes the tree
   from here alone
 - **`launcher`** builds `divbast-postgres`, static, from `cmd/` and
   divbast/ci's `supervise`, with `PG_MAJOR` built in
@@ -111,10 +113,11 @@ server it starts, use both. `divbast-initdb.so` stands in for `popen`,
 the image's own `postgres` or for `locale -a`, and starts the program
 itself. It is for `initdb` alone, never for the server.
 
-- **A refusal's line starts with `divbast-initdb: refused:`**, and PID 1
-  looks for those words: `initdb` hides a refused `postgres --check`,
-  writes its smallest settings, and exits 0. Never change them on one side
-  alone
+- **One line that starts with `divbast-initdb: refused:`** says what did not
+  run, both for a command line the library does not take and for a program
+  it could not start. PID 1 looks for those words: `initdb` hides a
+  `postgres --check` that did not run, writes its smallest settings, and
+  exits 0. Never change them on one side alone
 - **A value in single quotes is refused, by decision.** `initdb` quotes the
   value of a setting that holds a space, a comma or the like. There is no
   quote parser
@@ -171,8 +174,11 @@ itself. It is for `initdb` alone, never for the server.
   suppression, anywhere, needs an explicit, comment-level justification beside
   it to be accepted
 - REUSE-compliant SPDX headers on every file; this repository's licence is
-  **BSD-2-Clause**. Files that cannot hold a comment, or that a tool
-  rewrites whole, carry theirs in `.license` sidecars
+  **BSD-2-Clause**. The image's licences label names what the image ships
+  beyond its base, from each package's own copyright file, by hand: read it
+  again when a package joins or leaves `apt.lock.json`. Files that cannot
+  hold a comment, or that a tool rewrites whole, carry theirs in
+  `.license` sidecars
 - **Go is modern and idiomatic, and linted strictly**, under ci's
   `go/golangci.yml`. A check that runs inside a Containerfile build stage
   is bash, under ShellCheck, shfmt and `set -euo pipefail`, with a Go test
