@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+// Package volume looks after the volume the database is on: it holds the
+// volume for one container at a time, tells an empty one from one with a
+// database, and marks one whose first start has not finished. It never
+// deletes a database.
+package volume
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+// uid is the image's one user, which the volume must belong to.
+const uid = 65532
+
+// The files of this package's own, in the volume's root.
+const (
+	lockName   = ".divbast-lock"
+	markerName = ".divbast-first-start"
+)
+
+// versionName is the file PostgreSQL keeps its major version in, at the
+// top of a data directory.
+const versionName = "PG_VERSION"
+
+// upgrade is where a database of another major is sent.
+const upgrade = "see the upgrade steps in the README, https://github.com/divbast/postgres-oci-image#upgrading"
+
+// Volume is an open volume, which no other container can open.
+type Volume struct{ root string }
+
+// marker is what the marker of a first start holds: the folders the first
+// start fills. WAL is empty when the write-ahead log has none of its own.
+type marker struct {
+	Data string `json:"data"`
+	WAL  string `json:"wal,omitempty"`
+}
+
+// Mounted returns an error unless something is mounted at root, by
+// mountinfo, which has /proc/self/mountinfo's form. A database anywhere
+// else would be lost with the container.
+func Mounted(root string, mountinfo io.Reader) error {
+	table, err := io.ReadAll(mountinfo)
+	if err != nil {
+		return fmt.Errorf("reading the table of mounts: %w", err)
+	}
+	old := root + "/data"
+	atOld := false
+	for line := range strings.Lines(string(table)) {
+		// The fifth field is where it is mounted
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		switch fields[4] {
+		case root:
+			return nil
+		case old:
+			atOld = true
+		}
+	}
+	if atOld {
+		return fmt.Errorf("the volume is mounted at %s, the place for PostgreSQL 17 and older: mount it at %s", old, root)
+	}
+	return fmt.Errorf("no volume is mounted for the database: mount a volume at %s", root)
+}
+
+// Open takes the volume at root for this process, or returns an error when
+// another container has it, or uid cannot write to it. The kernel gives the
+// volume up when the process ends, however it ends.
+func Open(root string) (*Volume, error) {
+	const readWriteEnter = 0o7
+	if err := syscall.Access(root, readWriteEnter); err != nil {
+		return nil, fmt.Errorf("%s is not writable by uid %d, which must own the volume: %w", root, uid, err)
+	}
+	name := filepath.Join(root, lockName)
+	// A bare descriptor, never closed: the garbage collector closes an
+	// [os.File] nothing points to any more, and the lock would go with it
+	fd, err := syscall.Open(name, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = syscall.Close(fd)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another container is using this volume, by its lock on %s: a database has one server, so stop that one first", name)
+		}
+		return nil, fmt.Errorf("locking %s: %w", name, err)
+	}
+	return &Volume{root: root}, nil
+}
+
+// Check reports whether the volume is to get its first start, as one with
+// no database, or holds a database of PostgreSQL major in pgdata. Anything
+// else is an error that says what to do: a first start that did not
+// finish, a database of another major, or one that is not in pgdata.
+func (v *Volume) Check(pgdata, major string) (first bool, err error) {
+	rel, err := filepath.Rel(v.root, pgdata)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return false, fmt.Errorf("PGDATA is %q, and must be a folder inside %s", pgdata, v.root)
+	}
+	err = v.checkMarker()
+	if err != nil {
+		return false, err
+	}
+	found, err := version(pgdata)
+	switch {
+	case err != nil:
+		return false, err
+	case found == major:
+		return false, nil
+	case found != "":
+		return false, fmt.Errorf("%s holds a database of PostgreSQL %s, and this image runs %s: %s", pgdata, found, major, upgrade)
+	}
+	dir, found, err := find(v.root, 2)
+	switch {
+	case err != nil:
+		return false, err
+	case found == major:
+		return false, fmt.Errorf("%s holds a database of PostgreSQL %s, and PGDATA is %s: set PGDATA to the first", dir, found, pgdata)
+	case found != "":
+		return false, fmt.Errorf("%s holds a database of PostgreSQL %s, and this image runs %s: %s", dir, found, major, upgrade)
+	}
+	return true, nil
+}
+
+// checkMarker returns an error when a first start was cut short and left
+// something in its data directory. When it left nothing there, or someone
+// has emptied it since, checkMarker takes the marker away.
+func (v *Volume) checkMarker() error {
+	name := filepath.Join(v.root, markerName)
+	text, err := os.ReadFile(name) //nolint:gosec // G304: the marker's one name, on the volume
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var m marker
+	if err = json.Unmarshal(text, &m); err != nil {
+		return fmt.Errorf("reading %s: %w", name, err)
+	}
+	entries, err := os.ReadDir(m.Data)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if len(entries) == 0 {
+		return v.Unmark()
+	}
+	folders := m.Data
+	if m.WAL != "" {
+		folders += " and " + m.WAL
+	}
+	return fmt.Errorf("the first start on this volume did not finish, so its database is not whole: empty %s, and start again", folders)
+}
+
+// Mark says on the volume that a first start has begun, which fills pgdata,
+// and waldir when that is not empty. The marker is on the disk, whole, when
+// Mark returns.
+func (v *Volume) Mark(pgdata, waldir string) error {
+	text, err := json.Marshal(marker{Data: pgdata, WAL: waldir})
+	if err != nil {
+		return err
+	}
+	name := filepath.Join(v.root, markerName)
+	// Under another name first, so that a crash leaves no half of one
+	unfinished := name + ".new"
+	f, err := os.OpenFile(unfinished, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: the marker's one name, on the volume
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(text)
+	err = errors.Join(err, f.Sync(), f.Close())
+	if err != nil {
+		return err
+	}
+	err = os.Rename(unfinished, name)
+	if err != nil {
+		return err
+	}
+	return syncDir(v.root)
+}
+
+// Unmark says that the first start has finished. That is on the disk when
+// Unmark returns.
+func (v *Volume) Unmark() error {
+	if err := os.Remove(filepath.Join(v.root, markerName)); err != nil {
+		return err
+	}
+	return syncDir(v.root)
+}
+
+// RemoveStaleLocks removes the two lock files a server that was killed
+// leaves: its process ID in pgdata, and its socket's in socketDir. A new
+// container has process IDs of its own, so the ID in either can be another
+// process's by now, and PostgreSQL would not start. It is called with the
+// volume open and no server started, so no server can be using them.
+func RemoveStaleLocks(pgdata, socketDir string) error {
+	for _, name := range []string{
+		filepath.Join(pgdata, "postmaster.pid"),
+		filepath.Join(socketDir, ".s.PGSQL.5432.lock"),
+	} {
+		if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// find looks for a database in dir and up to depth folders below it, and
+// returns the first folder that holds one, with its major. A folder it
+// cannot read is an error, since a database may be in it.
+func find(dir string, depth int) (folder, major string, err error) {
+	major, err = version(dir)
+	if err != nil || major != "" {
+		return dir, major, err
+	}
+	if depth == 0 {
+		return "", "", nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+	}
+	for _, e := range entries {
+		// A new ext4 disk has lost+found, which is root's alone
+		if !e.IsDir() || e.Name() == "lost+found" {
+			continue
+		}
+		folder, major, err = find(filepath.Join(dir, e.Name()), depth-1)
+		if err != nil || major != "" {
+			return folder, major, err
+		}
+	}
+	return "", "", nil
+}
+
+// version returns the major version of the database in dir, and nothing
+// when dir holds none.
+func version(dir string) (string, error) {
+	text, err := os.ReadFile(filepath.Join(dir, versionName)) //nolint:gosec // G304: one name, in a folder of the volume
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+	}
+	return strings.TrimSpace(string(text)), nil
+}
+
+// syncDir puts the names in dir on the disk.
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // G304: the volume's root
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
