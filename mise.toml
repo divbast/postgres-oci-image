@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+[tools]
+"core:go" = "1.27.5"
+"aqua:golangci/golangci-lint" = "2.16.0"
+
+"aqua:hadolint/hadolint" = "2.19.0"
+"aqua:koalaman/shellcheck" = "0.12.0"
+"aqua:mvdan/sh" = "3.15.0"
+# The Python layer's demo: ruff formats and lints it, and ty type-checks it
+"aqua:astral-sh/ruff" = "0.17.8"
+"aqua:astral-sh/ty" = "1.5.0"
+# divbast/ci's divbast-pins runs uv lock on the Python layer, and its
+# -check uv lock --check offline, which needs a Python the layer's requires-python
+# admits: this one, the release of the Containerfile's DHI Python, so no
+# check downloads one. Renovate moves this Python in the DHI images and
+# packages pull request. This uv shares the group "uv" with the Containerfile's uv
+# image, whose bump may come first
+"aqua:astral-sh/uv" = "0.14.0"
+"core:python" = "3.15.3"
+"aqua:rhysd/actionlint" = "1.7.12"
+"pipx:reuse" = "6.3.0"
+"aqua:casey/just" = "1.60.0"
+
+"aqua:suzuki-shunsuke/pinact" = "5.0.2"
+"aqua:aquasecurity/trivy" = "0.77.0"
+# For divbast-scan, in app-check.yml's scan job: grype scans an image
+# whose base says ID=dhi, Docker's own model, which Trivy cannot read
+"aqua:anchore/grype" = "0.124.0"
+"aqua:zizmorcore/zizmor" = "1.34.0"
+# For divbast-verify-images, which app-check.yml's build job runs: it
+# verifies the distroless runtime's signature
+"aqua:sigstore/cosign" = "3.1.7"
+
+[env]
+# The toolchain is the one pinned above, never one go.mod's toolchain line
+# would download
+GOTOOLCHAIN = "local"
+# A PHP app made from the template keeps Composer's vendor/ at the module
+# root, and with a require in go.mod Go would take it for a Go vendor
+# directory and refuse to build. readonly is the default outside vendor
+# mode, and still refuses to edit go.mod.
+GOFLAGS = "-mod=readonly"
