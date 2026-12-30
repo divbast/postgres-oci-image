@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+[package]
+name = "divbast_initdb"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2.192"
+# posix_spawn is in "process"; opening files for the new program, add_open,
+# needs "fs" and "term"
+nix = { version = "0.32.0", default-features = false, features = ["process", "fs", "term"] }
+
+[profile.release]
+# A panic must never unwind into C
+panic = "abort"
+lto = true
+strip = true
