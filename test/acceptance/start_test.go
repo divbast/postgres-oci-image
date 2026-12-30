@@ -21,21 +21,29 @@ const (
 	preload = "/usr/lib/divbast-postgres/divbast-initdb.so"
 	// tmpfsSize is /tmp's size.
 	tmpfsSize = "64m"
-	// within bounds each wait for something that takes well under a second
-	// on an idle machine.
-	within = time.Minute
+	// within bounds each wait for something that takes a few seconds on an
+	// idle machine, such as a first start.
+	within = 5 * time.Minute
 	// every is how often a wait looks.
 	every = 200 * time.Millisecond
+	// secret is a part of the password no quoting changes, so that a log
+	// that holds the password in any form holds it.
+	secret = "Zq9-secret"
+	// password is the first role's, with every character in it that means
+	// something in SQL, in a password file or in a shell.
+	password = secret + `: '\x"$HOME`
 )
 
 // onVolume is a run of the image under the contract, with volume mounted at
-// target, and words as the container's command. An empty volume mounts none.
+// target, the password a first start needs, and words as the container's
+// command. An empty volume mounts none.
 func onVolume(image, volume, target string, words ...string) *harness.RunSpec {
 	spec := &harness.RunSpec{
 		Image:   image,
 		Network: "none",
 		Confine: harness.Contract(tmpfsSize),
 		Args:    words,
+		Env:     map[string]string{"POSTGRES_PASSWORD": password},
 	}
 	if volume != "" {
 		spec.Mounts = []harness.Mount{{Source: volume, Target: target, Volume: true}}
@@ -53,48 +61,77 @@ func emptyVolume(t *testing.T, e harness.Engine) string {
 	return volume
 }
 
-// database makes a volume with a new database on it, whose superuser
-// postgres needs no password over the socket. It runs initdb itself, since
-// the image cannot make a database yet.
-func database(t *testing.T, e harness.Engine, image string) string {
+// ownedVolume makes an empty volume that belongs to the image's user
+// wherever it is mounted: an engine gives a new one the owner of the folder
+// it is first mounted at.
+func ownedVolume(t *testing.T, e harness.Engine, image string) string {
 	t.Helper()
 	volume := emptyVolume(t, e)
-	spec := onVolume(image, volume, volumeRoot, "--username=postgres", "--auth=trust", "--no-sync")
-	spec.Entrypoint = []string{"initdb"}
-	spec.Env = map[string]string{"LD_PRELOAD": preload}
+	spec := onVolume(image, volume, volumeRoot)
+	spec.Entrypoint = []string{binary, "version"}
 	res, err := e.Run(t.Context(), t, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Code != 0 {
-		t.Fatalf("initdb exited %d: %s%s", res.Code, res.Stdout, res.Stderr)
+		t.Fatalf("version exited %d: %s", res.Code, res.Stderr)
 	}
 	return volume
+}
+
+// sharedFolder is where onShared mounts the volume its database is on.
+const sharedFolder = volumeRoot + "/shared"
+
+// onShared is a run with root as its volume, and its database on shared,
+// a volume of its own inside that.
+func onShared(image, root, shared string) *harness.RunSpec {
+	spec := onVolume(image, root, volumeRoot)
+	spec.Mounts = append(spec.Mounts, harness.Mount{Source: shared, Target: sharedFolder, Volume: true})
+	spec.Env["PGDATA"] = sharedFolder + "/19/docker"
+	return spec
+}
+
+// start starts spec, and does not wait for what comes of it.
+func start(t *testing.T, e harness.Engine, spec *harness.RunSpec) *harness.Container {
+	t.Helper()
+	c, err := e.Start(t.Context(), t, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 // startHealthy starts spec, and returns once the image's own health check
 // passes.
 func startHealthy(t *testing.T, e harness.Engine, spec *harness.RunSpec) *harness.Container {
 	t.Helper()
-	c, err := e.Start(t.Context(), t, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := start(t, e, spec)
+	waitHealthy(t, c)
+	return c
+}
+
+// waitHealthy returns once c's own health check passes.
+func waitHealthy(t *testing.T, c *harness.Container) {
+	t.Helper()
 	if err := harness.Poll(t.Context(), within, every, func(ctx context.Context) error { return healthy(ctx, c) }); err != nil {
 		t.Fatal(harness.WithLog(t.Context(), c, err))
 	}
-	return c
+}
+
+// running returns an error once c has stopped.
+func running(ctx context.Context, c *harness.Container) error {
+	now, err := c.Inspect(ctx)
+	if err == nil && !now.State.Running {
+		err = fmt.Errorf("the container stopped, with exit status %d", now.State.ExitCode)
+	}
+	return err
 }
 
 // healthy returns nil when c's health check passes, and an error to try
 // again after while it does not and c runs.
 func healthy(ctx context.Context, c *harness.Container) error {
-	now, err := c.Inspect(ctx)
-	if err != nil {
+	if err := running(ctx, c); err != nil {
 		return err
-	}
-	if !now.State.Running {
-		return fmt.Errorf("the container stopped, with exit status %d", now.State.ExitCode)
 	}
 	res, err := c.Exec(ctx, nil, binary, "health")
 	if err != nil {
@@ -106,9 +143,20 @@ func healthy(ctx context.Context, c *harness.Container) error {
 	return nil
 }
 
-// ask runs sql in c with psql, and returns what it answers.
-func ask(ctx context.Context, c *harness.Container, sql string) (string, error) {
-	res, err := c.Exec(ctx, nil, "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-c", sql)
+// login is what psql connects with. An empty Password gives none.
+type login struct{ Host, User, Database, Password string }
+
+// superuser is the first role of a first start with the defaults.
+var superuser = login{Host: "/tmp", User: "postgres", Database: "postgres", Password: password}
+
+// ask runs sql in c with psql, as l, and returns what it answers.
+func (l login) ask(ctx context.Context, c *harness.Container, sql string) (string, error) {
+	quote := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	info := fmt.Sprintf("host='%s' user='%s' dbname='%s'", l.Host, quote.Replace(l.User), quote.Replace(l.Database))
+	if l.Password != "" {
+		info += " password='" + quote.Replace(l.Password) + "'"
+	}
+	res, err := c.Exec(ctx, nil, "psql", "-X", "-w", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql, info)
 	if err != nil {
 		return "", err
 	}
@@ -119,20 +167,26 @@ func ask(ctx context.Context, c *harness.Container, sql string) (string, error) 
 }
 
 // query is ask, which must answer.
-func query(t *testing.T, c *harness.Container, sql string) string {
+func (l login) query(t *testing.T, c *harness.Container, sql string) string {
 	t.Helper()
-	answer, err := ask(t.Context(), c, sql)
+	answer, err := l.ask(t.Context(), c, sql)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return answer
 }
 
+// query is the superuser's query.
+func query(t *testing.T, c *harness.Container, sql string) string {
+	t.Helper()
+	return superuser.query(t, c, sql)
+}
+
 // until waits for sql to answer want.
 func until(t *testing.T, c *harness.Container, sql, want string) {
 	t.Helper()
 	err := harness.Poll(t.Context(), within, every, func(ctx context.Context) error {
-		answer, err := ask(ctx, c, sql)
+		answer, err := superuser.ask(ctx, c, sql)
 		if err == nil && answer != want {
 			err = harness.NotYet(fmt.Errorf("%q answers %q, want %q", sql, answer, want))
 		}
@@ -184,7 +238,7 @@ func TestCommand(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			c := startHealthy(t, e, onVolume(image, database(t, e, image), volumeRoot, words...))
+			c := startHealthy(t, e, onVolume(image, emptyVolume(t, e), volumeRoot, words...))
 			harness.Equal(harness.NewChecks(t), "max_connections is the command's", "42", query(t, c, "SHOW max_connections"))
 		})
 	}
@@ -196,8 +250,8 @@ func TestCommand(t *testing.T) {
 func TestServerEnvironment(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	spec := onVolume(image, database(t, e, image), volumeRoot)
-	spec.Env = map[string]string{"POSTGRES_PASSWORD": "acceptance-password", "LD_PRELOAD": preload}
+	spec := onVolume(image, emptyVolume(t, e), volumeRoot)
+	spec.Env["LD_PRELOAD"] = preload
 	c := startHealthy(t, e, spec)
 	pid := query(t, c, "SELECT split_part(pg_read_file('postmaster.pid'), E'\\n', 1)")
 	environ := query(t, c, "SELECT encode(pg_read_binary_file('/proc/"+pid+"/environ', 0, 100000), 'escape')")
@@ -211,7 +265,7 @@ func TestServerEnvironment(t *testing.T) {
 func TestReload(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	c := startHealthy(t, e, onVolume(image, database(t, e, image), volumeRoot))
+	c := startHealthy(t, e, onVolume(image, emptyVolume(t, e), volumeRoot))
 	query(t, c, "ALTER SYSTEM SET work_mem = '5MB'")
 	harness.Equal(harness.NewChecks(t), "the file alone changes nothing", "4MB", query(t, c, "SHOW work_mem"))
 	signal(t, e, c, "HUP")
@@ -223,9 +277,9 @@ func TestReload(t *testing.T) {
 func TestStopWithIdleClient(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	c := startHealthy(t, e, onVolume(image, database(t, e, image), volumeRoot))
+	c := startHealthy(t, e, onVolume(image, emptyVolume(t, e), volumeRoot))
 	client := exec.CommandContext(t.Context(), e.Name(), //nolint:gosec // G204: the engine ENGINE names, and a container the test started
-		"exec", "-i", "-e", "PGAPPNAME=idle-client", c.ID, "psql", "-X", "-U", "postgres")
+		"exec", "-i", "-e", "PGAPPNAME=idle-client", "-e", "PGPASSWORD="+password, c.ID, "psql", "-X", "-U", "postgres")
 	// psql waits for a line on its stdin for as long as this is open
 	stdin, err := client.StdinPipe()
 	if err != nil {
@@ -244,14 +298,14 @@ func TestStopWithIdleClient(t *testing.T) {
 // TestStaleLockFile starts on a volume whose last container was killed, and
 // whose lock file names a process ID that a thread of the new container's
 // PID 1 has. PostgreSQL takes that thread for a server that still runs.
-// The ID is one PID 1's threads had in the first container. Both containers
-// start the same way, so the new one has most likely given it to a thread
-// too, but nothing makes it: where it has not, the test passes and shows
-// nothing.
+// The ID is the lowest PID 1's threads had in the first container. A Go
+// program makes its first thread as it starts, so the new container has most
+// likely given that ID to a thread too, but nothing makes it: where it has
+// not, the test passes and shows nothing.
 func TestStaleLockFile(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	volume := database(t, e, image)
+	volume := emptyVolume(t, e)
 	c := startHealthy(t, e, onVolume(image, volume, volumeRoot))
 	thread := query(t, c, "SELECT min(id::int) FROM pg_ls_dir('/proc/1/task') AS id WHERE id::int > 1")
 	lock := query(t, c, "SHOW data_directory") + "/postmaster.pid"
@@ -268,17 +322,17 @@ func TestStaleLockFile(t *testing.T) {
 // TestOneContainerPerVolume gives one volume to three containers. The
 // second is refused while the first runs, and does it no harm; the third
 // starts once the first was killed. The server itself holds the locks of
-// the volume and of the database, so neither goes before its last process
-// does.
+// the volume, of the database's folder and of the database, so none goes
+// before its last process does.
 func TestOneContainerPerVolume(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	volume := database(t, e, image)
+	volume := emptyVolume(t, e)
 	checks := harness.NewChecks(t)
 	first := startHealthy(t, e, onVolume(image, volume, volumeRoot))
 	harness.Refuses(t, e, onVolume(image, volume, volumeRoot), 1, "a second container", "another container is using this volume")
 	harness.Equal(checks, "the first still answers", "1", query(t, first, "SELECT 1"))
-	harness.Equal(checks, "the server's processes hold both locks", "2", query(t, first,
+	harness.Equal(checks, "the server's processes hold all three locks", "3", query(t, first,
 		"SELECT count(*) FROM pg_ls_dir('/proc/self/fdinfo') AS fd WHERE pg_read_file('/proc/self/fdinfo/' || fd, true) LIKE '%FLOCK%'"))
 	signal(t, e, first, "KILL")
 	exitCode(t, first)
@@ -291,15 +345,9 @@ func TestOneContainerPerVolume(t *testing.T) {
 func TestOneContainerPerDatabase(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	shared := harness.Mount{Source: database(t, e, image), Target: volumeRoot + "/shared", Volume: true}
-	onShared := func() *harness.RunSpec {
-		spec := onVolume(image, emptyVolume(t, e), volumeRoot)
-		spec.Mounts = append(spec.Mounts, shared)
-		spec.Env = map[string]string{"PGDATA": shared.Target + "/19/docker"}
-		return spec
-	}
-	first := startHealthy(t, e, onShared())
-	harness.Refuses(t, e, onShared(), 1, "a second container", "another container is using this database")
+	shared := ownedVolume(t, e, image)
+	first := startHealthy(t, e, onShared(image, emptyVolume(t, e), shared))
+	harness.Refuses(t, e, onShared(image, emptyVolume(t, e), shared), 1, "a second container", "another container is using this database")
 	harness.Equal(harness.NewChecks(t), "the first still answers", "1", query(t, first, "SELECT 1"))
 }
 
@@ -309,7 +357,7 @@ func TestOneContainerPerDatabase(t *testing.T) {
 func TestOtherDataDirectory(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	volume := database(t, e, image)
+	volume := emptyVolume(t, e)
 	c := startHealthy(t, e, onVolume(image, volume, volumeRoot))
 	pgdata := query(t, c, "SHOW data_directory")
 	query(t, c, "COPY (SELECT $$data_directory = '"+volumeRoot+"'$$) TO '"+pgdata+"/other.conf'")

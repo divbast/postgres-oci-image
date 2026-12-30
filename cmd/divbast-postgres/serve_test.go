@@ -6,31 +6,8 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 )
-
-// TestChildEnv keeps the image's settings, a password among them, and the
-// library made for initdb alone from every other program. With nothing
-// left the environment is empty and not nil, which would mean PID 1's own.
-func TestChildEnv(t *testing.T) {
-	t.Parallel()
-	environ := []string{
-		"PATH=/usr/bin", "POSTGRES_PASSWORD=secret", "POSTGRES_=x", "LD_PRELOAD=/x.so",
-		"PGDATA=/data", "PGOPTIONS=-c a=POSTGRES_USER", "PGOPTIONS_=x", "NOT_POSTGRES_USER=x",
-	}
-	kept := []string{"PATH=/usr/bin", "PGDATA=/data", "PGOPTIONS=-c a=POSTGRES_USER", "PGOPTIONS_=x", "NOT_POSTGRES_USER=x"}
-	if got := childEnv(environ); !slices.Equal(got, kept) {
-		t.Errorf("childEnv gives %q, want %q", got, kept)
-	}
-	kept = slices.Delete(kept, 1, 3)
-	if got := childEnv(environ, "PGDATA", "PGOPTIONS"); !slices.Equal(got, kept) {
-		t.Errorf("childEnv without two more gives %q, want %q", got, kept)
-	}
-	if got := childEnv([]string{"POSTGRES_USER=x"}); got == nil || len(got) != 0 {
-		t.Errorf("childEnv with nothing left gives %#v, want an empty list that is not nil", got)
-	}
-}
 
 // TestServerPID reads the server's process ID from its lock file, and none
 // where the file names no server: kill(2) takes 0 and below for a group.

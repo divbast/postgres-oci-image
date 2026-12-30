@@ -11,11 +11,12 @@
 //
 // serve takes the volume at /var/lib/postgresql, and the database on it, for
 // this container alone. It checks that the database is of the image's major
-// version and is where PGDATA says, and runs the server on it. words are
-// the server's own arguments, and a first word postgres is left out. A
-// SIGTERM or SIGINT stops the server with its fast shutdown. A SIGHUP has it
-// read its settings files again. When the server ends by itself, so does
-// serve.
+// version and is where PGDATA says, and runs the server on it. On a volume
+// with no database it makes one first, as the POSTGRES_ settings say, and
+// applies the files in /docker-entrypoint-initdb.d to it. words are the
+// server's own arguments, and a first word postgres is left out. A SIGTERM
+// or SIGINT stops the server with its fast shutdown. A SIGHUP has it read
+// its settings files again. When the server ends by itself, so does serve.
 //
 // health asks the server for an answer over its socket. It prints nothing
 // when the server takes connections, and one line when it does not.
@@ -26,7 +27,8 @@
 // Exit codes:
 //
 //	0  stopped as asked, healthy, or the version printed
-//	1  the volume, the server's health or its version is at fault
+//	1  the volume, the first start, the server's health or its version is
+//	   at fault, or the first start was stopped
 //	2  the command line is wrong
 //
 // serve otherwise exits as the server does: with its status, or 128 plus
@@ -38,6 +40,9 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+
+	"github.com/divbast/ci/supervise"
+	"github.com/divbast/postgres-oci-image/internal/program"
 )
 
 // major is PostgreSQL's major version, the Containerfile's PG_MAJOR, which
@@ -74,7 +79,8 @@ func main() {
 
 // version returns the version of the server the image ships.
 func version(ctx context.Context) (string, error) {
-	out, err := run(ctx, childEnv(os.Environ()), program("postgres"), "-V")
+	out, err := supervise.New(nil, supervise.Options{}, nil).
+		Exec(ctx, []string{binary("postgres"), "-V"}, program.Env(os.Environ()), nil)
 	if err != nil {
 		return "", err
 	}

@@ -6,10 +6,9 @@
 PostgreSQL 19, for general use, in a container image that runs at zero
 Linux capabilities, with no new privileges, on a read-only root filesystem
 as uid 65532, with no shell. The image will be `ghcr.io/divbast/postgres`;
-nothing is published yet. PID 1, `divbast-postgres serve`, starts the
-server on a volume that holds a database, and refuses an empty one: it
-cannot make a database yet, so the acceptance suite makes its own with
-`initdb`. The suite does not run divbast/ci's contract suite yet.
+nothing is published yet. PID 1, `divbast-postgres serve`, makes a database
+on an empty volume and starts the server on it. The acceptance suite does
+not run divbast/ci's contract suite yet.
 
 The organisation's settings, rulesets and Renovate wiring live in
 `divbast/infra`.
@@ -106,15 +105,22 @@ checks Docker's signature on each before anything is built:
 
 ### PID 1
 
-`cmd/divbast-postgres` is PID 1 and the health check, on ci's `supervise`,
-and `internal/volume` looks after the volume. `serve` checks and locks the
-volume and the database, removes the lock files of a server that was
-killed, and runs the server.
-**It never deletes a database.**
+`cmd/divbast-postgres` is PID 1 and the health check, on ci's `supervise`.
+`internal/volume` looks after the volume, `internal/settings` reads the
+`POSTGRES_` variables, `internal/firststart` makes a new database, and
+`internal/program` runs PostgreSQL's programs beside the server. `serve`
+checks and locks the volume and the database, makes the database where
+there is none, removes the lock files of a server that was killed, and runs
+the server.
+**It never deletes a database.** `initdb` empties the folder it was given
+when it fails.
 
-- **Two locks make removing `postmaster.pid` safe, so both come first**: one
-  on a file in the volume's root, and one on the database's `PG_VERSION`,
-  since one database can be mounted inside two volumes
+- **Three locks make removing `postmaster.pid` safe, so all come first**: one
+  on a file in the volume's root, and two on the database, since one
+  database can be mounted inside two volumes. The lock on the data folder is
+  there before `initdb` makes anything. The one on `PG_VERSION` is there for
+  NFS, where Linux passes a file's lock on to the server and keeps a
+  folder's on the one machine
 - **A lock is a bare descriptor, never an `*os.File`**: the garbage
   collector closes a file nothing points to, and the lock goes with it
 - **A lock is not close-on-exec, on purpose**: the server inherits it. When
@@ -125,15 +131,46 @@ killed, and runs the server.
   server which one it would use, with `-C data_directory` after the
   container's command, and refuses any other. Never look for `-D` in the
   words instead: a settings file can name one too
-- **Every program PID 1 starts gets its environment from `childEnv`**, never
-  nil, which `supervise` takes for PID 1's own: a password is in that, and
-  `LD_PRELOAD` is for `initdb` alone
+- **Every program PID 1 starts gets its environment from `program.Env` or
+  `program.ClientEnv`**, never nil, which `supervise` takes for PID 1's own:
+  a password is in that, and `LD_PRELOAD` is for `initdb` alone. A client
+  gets the database's name by `PGDATABASE`, never as an argument, which it
+  would take for a connection string when it has a `=` in it
 - **SIGINT stops the server, never SIGTERM**, which waits for every client
   to leave. The bound on a stop is an hour, since the engine's stop timeout
   is the operator's
 - **`health` passes only once port 5432 is bound**: the server listens on
   TCP before it makes its socket, which `health` asks (`PostmasterMain` in
   its `postmaster.c`). divbast/ci's contract suite relies on it
+
+### The first start
+
+`firststart.Run`, in this order: everything that can be refused, by the
+settings, the init files and the container's command; the data folder, its
+lock and the marker, `.divbast-first-start` in the volume's root; `initdb`;
+a server on a socket in `/tmp/first-start`, for `createdb` and the init
+files; and last, the marker's removal.
+
+- **Nothing is made before the last check that can come first.** A refusal
+  leaves only the lock's file on the volume. The server reads the command
+  once then, on a scratch folder, and again on the real one, so that no init
+  file runs on another database
+- **A marker with files in the data folder is refused on every later start.**
+  An empty data folder takes the marker away: `initdb` cleans up when PID 1
+  ends it with SIGINT, which a stop and a refused command line both do
+- **The first start's server never listens where `health` looks**: a client
+  that waits for a healthy container would connect, and be cut off
+- **No password reaches the log.** `log_min_error_statement=panic` and
+  `log_error_verbosity=terse` for that server and `VERBOSITY=terse` for
+  `psql` are all needed: each alone lets the text of a failing statement
+  through. `initdb`'s own server logs the statement that sets the password
+  when the operator has it log statements, so `relay` takes the password out
+  of what `initdb` says
+- **`listen_addresses` is `'*'` already**, from DHI's package. A test holds
+  that, and nothing sets it
+- **A `.sql.gz` is read to its end twice**: before anything is made, since
+  `psql` would run the half of a damaged one and report success, and then
+  into a named pipe, since it can unpack to more than `/tmp` holds
 
 ### The preload library
 

@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -18,6 +17,9 @@ import (
 	"time"
 
 	"github.com/divbast/ci/supervise"
+	"github.com/divbast/postgres-oci-image/internal/firststart"
+	"github.com/divbast/postgres-oci-image/internal/program"
+	"github.com/divbast/postgres-oci-image/internal/settings"
 	"github.com/divbast/postgres-oci-image/internal/volume"
 )
 
@@ -36,9 +38,13 @@ const stopWithin = time.Hour
 // healthWithin bounds health, under the HEALTHCHECK's 10 s timeout.
 const healthWithin = 8 * time.Second
 
-// serve is the serve command: the checks of the volume, then the server,
-// with words as its arguments, until SIGTERM or SIGINT. It returns the exit
-// code.
+// errUnfinished is a stop during a first start. It is no clean stop, since
+// the database asked for is not there.
+var errUnfinished = errors.New("stopped before the first start was done, so there is no database to use yet")
+
+// serve is the serve command: the checks of the volume, a new database
+// where there is none, then the server, with words as its arguments, until
+// SIGTERM or SIGINT. It returns the exit code.
 func serve(words []string) int {
 	// Before all else, and never given back, so that a stop is seen at
 	// every step, and a reload never ends PID 1
@@ -49,10 +55,10 @@ func serve(words []string) int {
 	if len(words) > 0 && words[0] == "postgres" {
 		words = words[1:]
 	}
-	server := slices.Concat([]string{program("postgres"), "-c", "unix_socket_directories=" + socketDir}, words)
+	server := slices.Concat([]string{binary("postgres"), "-c", "unix_socket_directories=" + socketDir}, words)
 	pgdata := os.Getenv("PGDATA")
 	err := prepare(ctx, server, pgdata)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !errors.Is(err, errUnfinished) {
 		return 0
 	}
 	if err != nil {
@@ -66,7 +72,7 @@ func serve(words []string) int {
 	code, err := supervise.Run(ctx, &supervise.Program{
 		Name: "postgres",
 		Argv: server,
-		Env:  childEnv(os.Environ()),
+		Env:  program.Env(os.Environ()),
 		// The fast shutdown, which ends the clients' sessions: SIGTERM
 		// would wait for each client to leave
 		StopSignal: syscall.SIGINT,
@@ -101,54 +107,31 @@ func prepare(ctx context.Context, server []string, pgdata string) error {
 		return err
 	}
 	if first {
-		return fmt.Errorf("%s holds no database, and this image cannot make one yet", volumeRoot)
+		err = firstStart(ctx, v, server)
+		if err != nil && ctx.Err() != nil {
+			return errUnfinished
+		}
+	} else if err = v.LockFolder(pgdata); err == nil {
+		// Only then: a container whose first start is still at work holds
+		// the folder, and is about to take this one
+		err = v.LockData(pgdata)
 	}
-	if err := checkDataDirectory(ctx, server, pgdata); err != nil {
+	if err != nil {
 		return err
 	}
-	if err := v.LockData(pgdata); err != nil {
+	if err := program.CheckDataDirectory(ctx, server, os.Environ(), pgdata); err != nil {
 		return err
 	}
 	return volume.RemoveStaleLocks(pgdata, socketDir)
 }
 
-// checkDataDirectory returns an error unless server, the server's command
-// line, starts it on pgdata, the one folder that is checked and locked. The
-// server is asked, since its arguments and its settings files have many
-// ways to name another. What it has to say about a wrong one goes to the
-// log.
-func checkDataDirectory(ctx context.Context, server []string, pgdata string) error {
-	r, w, err := os.Pipe()
+// firstStart makes the database the settings ask for on v.
+func firstStart(ctx context.Context, v *volume.Volume, server []string) error {
+	s, err := settings.Load(os.Getenv)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = r.Close() }()
-	// It prints the setting, and starts nothing
-	p, err := supervise.Start(slices.Concat(server, []string{"-C", "data_directory"}), childEnv(os.Environ()), w, os.Stderr)
-	err = errors.Join(err, w.Close())
-	if err != nil {
-		return err
-	}
-	// It has ended before serve goes on: a program that runs on beside the
-	// server could hold the locks for longer than the server does
-	if code := exitStatus(ctx, p); code != 0 {
-		return fmt.Errorf("PostgreSQL does not take the container's command or its settings files: it exited with status %d", code)
-	}
-	out, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	if dir := filepath.Clean(strings.TrimSuffix(string(out), "\n")); dir != filepath.Clean(pgdata) {
-		return fmt.Errorf("the container's command or a settings file has the server use %s, and PGDATA is %s: leave the folder out of them, and set PGDATA instead", dir, pgdata)
-	}
-	return nil
-}
-
-// exitStatus waits for p to end, and returns its exit status, or -1 when a
-// signal ended it. It kills p once ctx ends.
-func exitStatus(ctx context.Context, p *supervise.Process) int {
-	defer context.AfterFunc(ctx, func() { p.Signal(syscall.SIGKILL) })()
-	return p.Status().ExitStatus()
+	return firststart.Run(ctx, &s, v, server, os.Environ())
 }
 
 // passReloads passes each SIGHUP PID 1 gets on to the server, which reads
@@ -182,11 +165,20 @@ func serverPID(pgdata string) int {
 func health(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, healthWithin)
 	defer cancel()
-	p, err := supervise.Start([]string{program("pg_isready"), "-q", "-h", socketDir, "-p", "5432"}, clientEnv(), nil, os.Stderr)
+	// With no role and database of its own the server logs each check as
+	// a client it refuses, where the socket asks for no password
+	user, database, err := settings.Role(os.Getenv)
+	if err != nil {
+		// A file that is gone since the first start is no fault of the
+		// server's
+		user, database = settings.DefaultUser, settings.DefaultUser
+	}
+	p, err := supervise.Start([]string{binary("pg_isready"), "-q", "-h", socketDir, "-p", "5432"},
+		program.ClientEnv(os.Environ(), user, database), nil, os.Stderr)
 	if err != nil {
 		return err
 	}
-	switch code := exitStatus(ctx, p); code {
+	switch code := program.Wait(ctx, p); code {
 	case 0:
 		return nil
 	case 1:
@@ -198,35 +190,7 @@ func health(ctx context.Context) error {
 	}
 }
 
-// run runs one of PostgreSQL's programs to its end, and returns what it
-// wrote to stdout.
-func run(ctx context.Context, env []string, argv ...string) ([]byte, error) {
-	return supervise.New(nil, supervise.Options{}, nil).Exec(ctx, argv, env, nil)
-}
-
-// program is the path of one of PostgreSQL's programs.
-func program(name string) string {
+// binary is the path of PostgreSQL's program name.
+func binary(name string) string {
 	return "/usr/lib/postgresql/" + major + "/bin/" + name
-}
-
-// childEnv returns environ for a program PID 1 starts: without the image's
-// own settings, one of which is a password, without the library made for
-// initdb alone, and without the variables more names. It is never nil,
-// which supervise takes for PID 1's own environment.
-func childEnv(environ []string, more ...string) []string {
-	env := make([]string, 0, len(environ))
-	for _, setting := range environ {
-		name, _, _ := strings.Cut(setting, "=")
-		if !strings.HasPrefix(name, "POSTGRES_") && name != "LD_PRELOAD" && !slices.Contains(more, name) {
-			env = append(env, setting)
-		}
-	}
-	return env
-}
-
-// clientEnv is childEnv for the client programs PID 1 runs itself, without
-// the settings that would send them to another server than its own, or
-// have that one refuse them.
-func clientEnv() []string {
-	return childEnv(os.Environ(), "PGHOSTADDR", "PGSERVICE", "PGOPTIONS")
 }

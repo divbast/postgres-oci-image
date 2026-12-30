@@ -8,9 +8,8 @@ Linux capabilities, with no new privileges, on a read-only root filesystem
 as a non-root user, with no shell in it.
 
 **The image is not finished, and is not published.** It holds the server,
-its client programs and the contrib extensions, and starts the server on a
-volume that already holds a database. It cannot make a database on an empty
-volume yet.
+its client programs and the contrib extensions. It makes a database on an
+empty volume, and runs the server on it.
 
 ## Container Features
 
@@ -31,13 +30,16 @@ write-ahead log kept apart from the database.
 
 - **The volume is required.** The container does not start without one at
   `/var/lib/postgresql`. The volume must belong to uid 65532.
+- **A password is required** the first time: see [The first
+  start](#the-first-start).
 - **One database, one container.** The container locks the volume and the
   database while it runs, and a second one on either does not start. This
   holds between containers on one machine. Between machines it holds only
   where the file system they share passes locks on. It does not hold on a
   network drive mounted with local locks, or between containers that each
   run in a virtual machine of their own. There, two servers on one database
-  destroy it, so make sure yourself that only one runs.
+  destroy it, so make sure yourself that only one runs. Between machines,
+  let one container finish its first start before you start another.
 - **The command is the server's own arguments**, such as
   `-c max_connections=42`, with or without the word `postgres` in front.
   They cannot name another data directory, and neither can a settings file:
@@ -51,6 +53,53 @@ write-ahead log kept apart from the database.
 - **The health check** passes once the server takes connections. With
   Podman, pass it yourself:
   `--health-cmd '["/usr/local/bin/divbast-postgres","health"]'`.
+
+## The first start
+
+On a volume with no database the container makes one, from these settings.
+Later starts do not read them, but for the two names, which the health check
+uses.
+
+| Variable | Meaning |
+|---|---|
+| `POSTGRES_PASSWORD_FILE` or `POSTGRES_PASSWORD` | The first role's password. Required. It cannot hold a line break |
+| `POSTGRES_USER`, `POSTGRES_USER_FILE` | The first role, a superuser. `postgres` if not set |
+| `POSTGRES_DB`, `POSTGRES_DB_FILE` | The first database. The role's name if not set |
+| `POSTGRES_INITDB_ARGS`, `POSTGRES_INITDB_ARGS_FILE` | More arguments for `initdb`. Single and double quotes keep spaces in a word, and nothing is expanded |
+| `POSTGRES_INITDB_WALDIR` | A folder for the write-ahead log, such as `/var/lib/postgresql-wal` with a volume of its own |
+| `POSTGRES_HOST_AUTH_METHOD` | Only `scram-sha-256`, which is also the default. For any other, edit `pg_hba.conf` |
+| `PGDATA` | The database's folder, inside the volume |
+
+A `_FILE` variable names a file that holds the value, and line breaks at the
+file's end are left out. A variable and its `_FILE` form cannot both be set.
+
+- **Every connection needs the password**, over the network and over the
+  Unix socket alike. `--auth-local=trust` in `POSTGRES_INITDB_ARGS` opens
+  the socket.
+- **The default locale is PostgreSQL's own `C.UTF-8`**, so the order of text
+  never changes with an update of the image. Any option about locales in
+  `POSTGRES_INITDB_ARGS` replaces it, such as `--locale=en_US.UTF-8`, or
+  `--locale-provider=icu --icu-locale=en-US`.
+- **A setting with a space, a comma or a quote in its value** cannot be given
+  in `POSTGRES_INITDB_ARGS`, and the start fails if it is. Give it on the
+  container's command line, or put it in `postgresql.conf` afterwards.
+- **Init files**: each `.sql` and `.sql.gz` file in
+  `/docker-entrypoint-initdb.d` is applied to the first database, in the
+  order of the names, as the first role. The first error ends the start.
+  `.sh`, `.sql.xz` and `.sql.zst` files are refused, and any other is
+  ignored. Messages leave out the text of the statement that failed, since
+  it can hold a password.
+- **The health check fails until the first start is done**, so nothing that
+  waits for it connects too early.
+- **A first start that is stopped or fails** can leave a database that is
+  not whole. The container then refuses to start, and names the folder to
+  empty. What is wrong with the settings, the init files' names or the
+  command is found before anything is made.
+
+An init file can read a password from a file, so that it is not in the init
+file itself:
+
+    DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;
 
 ## Upgrading
 
