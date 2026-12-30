@@ -247,7 +247,7 @@ func TestMarker(t *testing.T) {
 			// As initdb leaves it when it is cut short
 			write(t, filepath.Join(pgdata, "PG_VERSION"), "19\n")
 			_, err := v.Check(pgdata, major)
-			wantError(t, err, "empty "+pgdata, wal)
+			wantError(t, err, "restored a database to "+pgdata+" since, do not empty it", "empty "+pgdata, wal)
 			if _, err = os.Stat(marker); err != nil {
 				t.Errorf("a refusal took the marker away: %v", err)
 			}
@@ -269,8 +269,8 @@ func TestMarker(t *testing.T) {
 	}
 }
 
-// TestMarkerUnreadable sends the operator to the database's folder and the
-// marker, and to nothing else on the volume.
+// TestMarkerUnreadable names the marker and the database's folder, and
+// what keeps a restored database.
 func TestMarkerUnreadable(t *testing.T) {
 	t.Parallel()
 	v := open(t)
@@ -278,7 +278,28 @@ func TestMarkerUnreadable(t *testing.T) {
 	write(t, marker, "{")
 	pgdata := v.root + "/" + data
 	_, err := v.Check(pgdata, major)
-	wantError(t, err, "empty "+pgdata+" and remove "+marker)
+	wantError(t, err, marker, "restored a database to "+pgdata+" since", "empty "+pgdata)
+}
+
+// TestMarkerMoved does what the refusal says keeps a restored database: it
+// moves the files to a new folder, and sets PGDATA to that.
+func TestMarkerMoved(t *testing.T) {
+	t.Parallel()
+	v := open(t)
+	old, kept := v.root+"/19/docker", v.root+"/19/restored"
+	write(t, filepath.Join(old, "PG_VERSION"), "19\n")
+	write(t, filepath.Join(kept, "x"), "")
+	if err := v.Mark(old, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(old, "PG_VERSION"), filepath.Join(kept, "PG_VERSION")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := v.Check(kept, major)
+	wantError(t, err)
+	if first {
+		t.Error("the restored database passes for none")
+	}
 }
 
 // TestUnmark ends a first start: the database is then like any other.
@@ -294,6 +315,29 @@ func TestUnmark(t *testing.T) {
 	wantError(t, err)
 	if first {
 		t.Error("a volume with a database passes for an empty one")
+	}
+}
+
+// TestUnmarkEmpty takes the marks away once a first start has failed, when
+// it has left nothing in the folder, and only then.
+func TestUnmarkEmpty(t *testing.T) {
+	t.Parallel()
+	for _, left := range []string{"", "x"} {
+		v := open(t)
+		pgdata := t.TempDir()
+		if err := v.Mark(pgdata, ""); err != nil {
+			t.Fatal(err)
+		}
+		if left != "" {
+			write(t, filepath.Join(pgdata, left), "")
+		}
+		if err := v.UnmarkEmpty(pgdata); err != nil {
+			t.Fatal(err)
+		}
+		_, err := os.Stat(filepath.Join(v.root, ".divbast-first-start"))
+		if gone := errors.Is(err, fs.ErrNotExist); gone != (left == "") {
+			t.Errorf("with %q left, the marker is gone: %v", left, gone)
+		}
 	}
 }
 

@@ -85,7 +85,8 @@ func Run(ctx context.Context, s *settings.Settings, v *volume.Volume, server, en
 		return err
 	}
 	if err := f.initdb(ctx); err != nil {
-		return err
+		// It has removed what it made, most often
+		return errors.Join(err, v.UnmarkEmpty(s.Data))
 	}
 	if err := v.LockData(s.Data); err != nil {
 		return err
@@ -244,6 +245,7 @@ func (f *start) fill(ctx context.Context) error {
 		// of one that fails the message alone. Last, since the command may
 		// have the server log every statement
 		"-c", "log_statement=none", "-c", "log_min_duration_statement=-1",
+		"-c", "log_min_duration_sample=-1", "-c", "log_transaction_sample_rate=0",
 		"-c", "log_min_error_statement=panic", "-c", "log_error_verbosity=terse",
 	}), program.Env(f.environ), os.Stdout, os.Stderr)
 	if err != nil {

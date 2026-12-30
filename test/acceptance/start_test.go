@@ -149,14 +149,19 @@ type login struct{ Host, User, Database, Password string }
 // superuser is the first role of a first start with the defaults.
 var superuser = login{Host: "/tmp", User: "postgres", Database: "postgres", Password: password}
 
-// ask runs sql in c with psql, as l, and returns what it answers.
-func (l login) ask(ctx context.Context, c *harness.Container, sql string) (string, error) {
+// info is l as a connection string.
+func (l login) info() string {
 	quote := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
 	info := fmt.Sprintf("host='%s' user='%s' dbname='%s'", l.Host, quote.Replace(l.User), quote.Replace(l.Database))
 	if l.Password != "" {
 		info += " password='" + quote.Replace(l.Password) + "'"
 	}
-	res, err := c.Exec(ctx, nil, "psql", "-X", "-w", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql, info)
+	return info
+}
+
+// ask runs sql in c with psql, as l, and returns what it answers.
+func (l login) ask(ctx context.Context, c *harness.Container, sql string) (string, error) {
+	res, err := c.Exec(ctx, nil, "psql", "-X", "-w", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql, l.info())
 	if err != nil {
 		return "", err
 	}

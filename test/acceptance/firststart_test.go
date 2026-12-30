@@ -245,7 +245,9 @@ func TestInitFileReadsSecret(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
 	const other = "Hw4-other"
-	spec := withFiles(t, onVolume(image, emptyVolume(t, e), volumeRoot, "-c", "log_statement=all", "-c", "log_min_duration_statement=0"), "/run/secrets", map[string]string{"app_password": other + "\n"})
+	spec := withFiles(t, onVolume(image, emptyVolume(t, e), volumeRoot,
+		"-c", "log_statement=all", "-c", "log_min_duration_statement=0", "-c", "log_transaction_sample_rate=1",
+		"-c", "log_min_duration_sample=0", "-c", "log_statement_sample_rate=1"), "/run/secrets", map[string]string{"app_password": other + "\n"})
 	withFiles(t, spec, initFolder, map[string]string{
 		"app.sql":   `DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;`,
 		"plain.sql": "CREATE ROLE plain LOGIN PASSWORD '" + other + "';",
@@ -255,6 +257,11 @@ func TestInitFileReadsSecret(t *testing.T) {
 	harness.Equal(harness.NewChecks(t), "the role has the password", "app", app.query(t, c, "SELECT current_user"))
 	harness.LogLacks(t, c, "the log does not", other)
 }
+
+// halfMade is in the refusal of a database on sharedFolder whose first start
+// did not finish. A database restored there gets the same line, so what
+// keeps that one comes before what deletes it.
+const halfMade = "If you have restored a database to " + sharedFolder + "/19/docker since, do not empty it:"
 
 // TestFailingInitFile leaves a database that is not whole, which no later
 // start takes for one that is. The refusal names the folder to empty, and
@@ -274,7 +281,7 @@ func TestFailingInitFile(t *testing.T) {
 	harness.LogLacks(t, c, "and has no password", secret)
 
 	spec.Mounts = spec.Mounts[:2]
-	harness.Refuses(t, e, spec, 1, "the next start", "empty "+sharedFolder+"/19/docker, and start again")
+	harness.Refuses(t, e, spec, 1, "the next start", halfMade)
 	probed(t, startHealthy(t, e, onShared(image, root, ownedVolume(t, e, image))))
 }
 
@@ -334,7 +341,42 @@ func TestHalfMadeDatabaseElsewhere(t *testing.T) {
 	c := startSleeping(t, e, onShared(image, emptyVolume(t, e), shared))
 	signal(t, e, c, "KILL")
 	exitCode(t, c)
-	harness.Refuses(t, e, onShared(image, emptyVolume(t, e), shared), 1, "a second container", "empty "+sharedFolder+"/19/docker, and start again")
+	harness.Refuses(t, e, onShared(image, emptyVolume(t, e), shared), 1, "a second container", halfMade)
+}
+
+// TestRestoreAfterFailedFirstStart restores a backup into the folder of a
+// first start that was killed, once that was emptied and a start has seen
+// it empty. That start is refused, for want of a password, and takes the
+// marks away all the same.
+func TestRestoreAfterFailedFirstStart(t *testing.T) {
+	t.Parallel()
+	e, image := underTest(t)
+	root, shared := emptyVolume(t, e), ownedVolume(t, e, image)
+	pgdata := sharedFolder + "/19/docker"
+	c := startSleeping(t, e, onShared(image, root, shared))
+	signal(t, e, c, "KILL")
+	exitCode(t, c)
+
+	// Another database's container, which can write to the folder too
+	spec := onShared(image, emptyVolume(t, e), shared)
+	delete(spec.Env, "PGDATA")
+	spec.Probe = &harness.ProbeSpec{AppPackage: "./probe"}
+	source := startHealthy(t, e, spec)
+	query(t, source, "CREATE TABLE kept AS SELECT 42 AS answer")
+	inSource := func(argv ...string) {
+		t.Helper()
+		if res, err := source.Exec(t.Context(), nil, argv...); err != nil || res.Code != 0 {
+			t.Fatalf("%s: %v, exit status %d: %s", argv[0], err, res.Code, res.Stderr)
+		}
+	}
+	inSource(harness.AppProbePath, pgdata)
+	spec = onShared(image, root, shared)
+	spec.Env["POSTGRES_PASSWORD"] = ""
+	harness.Refuses(t, e, spec, 1, "a start on the empty folder", "a new database needs a password")
+	inSource("pg_basebackup", "--no-password", "--checkpoint=fast", "--pgdata="+pgdata, "--dbname="+superuser.info())
+
+	c = startHealthy(t, e, onShared(image, root, shared))
+	harness.Equal(harness.NewChecks(t), "the restored database has its rows", "42", query(t, c, "SELECT answer FROM kept"))
 }
 
 // TestTwoFirstStarts starts two containers with a volume each and one

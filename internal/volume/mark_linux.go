@@ -5,6 +5,7 @@ package volume
 
 import (
 	"errors"
+	"fmt"
 	"syscall"
 )
 
@@ -18,13 +19,17 @@ func setMark(dir string) error {
 	return supported(syscall.Setxattr(dir, markName, []byte("1"), 0))
 }
 
-// hasMark reports whether dir has the mark.
+// hasMark reports whether dir has the mark. One that is gone has none.
 func hasMark(dir string) (bool, error) {
 	_, err := syscall.Getxattr(dir, markName, nil)
-	if errors.Is(err, syscall.ENODATA) || errors.Is(err, syscall.ENOTSUP) {
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, syscall.ENODATA), errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.ENOENT):
 		return false, nil
+	default:
+		return false, fmt.Errorf("looking for the mark of a first start on %s as uid %d: %w", dir, uid, err)
 	}
-	return err == nil, err
 }
 
 // removeMark takes the mark off dir, where it has one.

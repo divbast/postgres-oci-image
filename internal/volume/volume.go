@@ -35,6 +35,9 @@ const versionName = "PG_VERSION"
 // upgrade is where a database of another major is sent.
 const upgrade = "see the upgrade steps in the README, https://github.com/divbast/postgres-oci-image#upgrading"
 
+// restored is where the owner of a restored database is sent.
+const restored = "see the README, https://github.com/divbast/postgres-oci-image#a-first-start-that-did-not-finish"
+
 // Volume is an open volume, which no other container can open.
 type Volume struct{ root string }
 
@@ -83,7 +86,7 @@ func Open(root string) (*Volume, error) {
 	if err := syscall.Access(root, readWriteEnter); err != nil {
 		return nil, fmt.Errorf("%s is not writable by uid %d, which must own the volume: %w", root, uid, err)
 	}
-	if err := lock(filepath.Join(root, lockName), syscall.O_RDWR|syscall.O_CREAT, "volume"); err != nil {
+	if _, err := lock(filepath.Join(root, lockName), syscall.O_RDWR|syscall.O_CREAT, "volume"); err != nil {
 		return nil, err
 	}
 	return &Volume{root: root}, nil
@@ -99,11 +102,11 @@ func (v *Volume) NewFolder(pgdata string) error {
 	if err := v.LockFolder(pgdata); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(pgdata)
+	empty, err := isEmpty(pgdata)
 	if err != nil {
 		return err
 	}
-	if len(entries) > 0 {
+	if !empty {
 		return fmt.Errorf("a new database needs an empty folder, and %s holds files: set PGDATA to another folder inside %s", pgdata, v.root)
 	}
 	return nil
@@ -117,7 +120,8 @@ func (v *Volume) NewFolder(pgdata string) error {
 // container off a database that is only half made.
 func (*Volume) LockFolder(pgdata string) error {
 	// A folder can only be open for reading
-	return lock(pgdata, syscall.O_RDONLY|syscall.O_DIRECTORY, "database")
+	_, err := lock(pgdata, syscall.O_RDONLY|syscall.O_DIRECTORY, "database")
+	return err
 }
 
 // LockData takes the database in pgdata once more, by a file in it. Between
@@ -128,40 +132,48 @@ func (*Volume) LockData(pgdata string) error {
 	// The one file that every database has, and that PostgreSQL never
 	// writes again. Open for writing too, which NFS wants for a lock that
 	// is not shared
-	return lock(filepath.Join(pgdata, versionName), syscall.O_RDWR, "database")
+	_, err := lock(filepath.Join(pgdata, versionName), syscall.O_RDWR, "database")
+	return err
 }
 
 // lock takes the lock on the file or folder name, which it opens with
-// flags, and holds it for good. what is what the lock stands for.
-func lock(name string, flags int, what string) error {
+// flags, and holds it until fd is closed, or else for good. what is what
+// the lock stands for.
+func lock(name string, flags int, what string) (fd int, err error) {
 	// A bare descriptor, never closed: the garbage collector closes an
 	// [os.File] nothing points to any more, and the lock would go with it.
 	// It is not close-on-exec, so the server and all its processes have it
 	// too. When PID 1 is killed, the kernel closes its files first and ends
 	// the container's other processes after, and until the last of them is
 	// gone they can still write
-	fd, err := syscall.Open(name, flags, 0o600)
+	fd, err = syscall.Open(name, flags, 0o600)
 	if err != nil {
-		return fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
+		return -1, fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
 	}
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err != nil {
 		_ = syscall.Close(fd)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return fmt.Errorf("another container is using this %s, by its lock on %s: a database has one server, so stop that one first", what, name)
+			return -1, fmt.Errorf("another container is using this %s, by its lock on %s: a database has one server, so stop that one first", what, name)
 		}
-		return fmt.Errorf("locking %s: %w", name, err)
+		return -1, fmt.Errorf("locking %s: %w", name, err)
 	}
-	return nil
+	return fd, nil
 }
 
 // Check reports whether the volume is to get its first start, as one with
 // no database, or holds a database of PostgreSQL major in pgdata. Anything
 // else is an error that says what to do: a first start that did not
-// finish, a database of another major, or one that is not in pgdata.
+// finish, a database of another major, or one that is not in pgdata. An
+// empty folder loses the marks of a first start.
 func (v *Volume) Check(pgdata, major string) (first bool, err error) {
 	rel, err := filepath.Rel(v.root, pgdata)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return false, fmt.Errorf("PGDATA is %q, and must be a folder inside %s", pgdata, v.root)
+	}
+	_, err = clean(pgdata)
+	if err != nil {
+		return false, err
 	}
 	err = v.checkMarker(pgdata)
 	if err != nil {
@@ -190,7 +202,7 @@ func (v *Volume) Check(pgdata, major string) (first bool, err error) {
 
 // checkMarker returns an error when a first start was cut short and left
 // something in its data directory. When it left nothing there, or someone
-// has emptied it since, checkMarker takes the marker away. A marker that
+// has emptied it since, checkMarker takes both marks away. A marker that
 // cannot be read is taken to be about pgdata.
 func (v *Volume) checkMarker(pgdata string) error {
 	name := filepath.Join(v.root, markerName)
@@ -202,22 +214,55 @@ func (v *Volume) checkMarker(pgdata string) error {
 	}
 	var m marker
 	if err = json.Unmarshal(text, &m); err != nil {
-		return fmt.Errorf("%s cannot be read, so the first start may not have finished: empty %s and remove %s, or, if you know that the database is whole, remove %s alone: %w", name, pgdata, name, name, err)
+		return fmt.Errorf("%s cannot be read, so the first start may not have finished. "+
+			"If you have restored a database to %s since, or know that the one there is whole, remove %s alone. "+
+			"If not, remove it and empty %s: %s: %w", name, pgdata, name, pgdata, restored, err)
 	}
-	entries, err := os.ReadDir(m.Data)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	empty, err := clean(m.Data)
+	if err != nil {
 		return err
 	}
-	if len(entries) == 0 {
-		// The mark on the folder stays: where the folder is not mounted
-		// now, the database is still there, and no more whole
+	if empty {
 		return v.removeMarker()
 	}
 	folders := m.Data
 	if m.WAL != "" {
 		folders += " and " + m.WAL
 	}
-	return unfinished(folders)
+	return unfinished(m.Data, folders)
+}
+
+// clean reports whether the folder pgdata is empty or gone. It takes the
+// mark off an empty one: a database that is put there next is not the first
+// start's, and must not pass for half made. Another container's first start
+// marks the folder while it is still empty, so clean takes the folder's
+// lock to look into a marked one, and gives it up again.
+func clean(pgdata string) (empty bool, err error) {
+	marked, err := hasMark(pgdata)
+	if err != nil {
+		return false, err
+	}
+	if marked {
+		fd, lockErr := lock(pgdata, syscall.O_RDONLY|syscall.O_DIRECTORY, "database")
+		if lockErr != nil {
+			return false, lockErr
+		}
+		defer func() { _ = syscall.Close(fd) }()
+	}
+	empty, err = isEmpty(pgdata)
+	if err != nil || !empty || !marked {
+		return empty, err
+	}
+	return true, takeOff(pgdata)
+}
+
+// isEmpty reports whether the folder dir is empty or gone.
+func isEmpty(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+	}
+	return len(entries) == 0, nil
 }
 
 // Mark says that a first start has begun, which fills pgdata, and waldir
@@ -227,7 +272,9 @@ func (v *Volume) checkMarker(pgdata string) error {
 // the folder, where that is mounted inside another volume. It is an
 // attribute of the folder and no file in it, since initdb wants it empty.
 // On a file system that has no such attributes the first is the only one,
-// and a database half made is not seen from another volume.
+// and a database half made is not seen from another volume. The same goes
+// for a copy: cp -a, rsync -X and tar --xattrs take the attribute along,
+// and cp -r, rsync -a and tar alone do not.
 func (v *Volume) Mark(pgdata, waldir string) error {
 	if err := setMark(pgdata); err != nil {
 		return fmt.Errorf("marking %s: %w", pgdata, err)
@@ -261,13 +308,29 @@ func (v *Volume) Mark(pgdata, waldir string) error {
 // Unmark says that the first start, which filled pgdata, has finished. That
 // is on the disk when Unmark returns.
 func (v *Volume) Unmark(pgdata string) error {
-	if err := removeMark(pgdata); err != nil {
-		return fmt.Errorf("taking the mark off %s: %w", pgdata, err)
-	}
-	if err := syncDir(pgdata); err != nil {
+	if err := takeOff(pgdata); err != nil {
 		return err
 	}
 	return v.removeMarker()
+}
+
+// UnmarkEmpty is Unmark for a first start that has failed and left nothing
+// in pgdata, which NewFolder has taken. Where something is left it does
+// nothing.
+func (v *Volume) UnmarkEmpty(pgdata string) error {
+	empty, err := isEmpty(pgdata)
+	if err != nil || !empty {
+		return err
+	}
+	return v.Unmark(pgdata)
+}
+
+// takeOff takes the mark off the folder pgdata, on the disk too.
+func takeOff(pgdata string) error {
+	if err := removeMark(pgdata); err != nil {
+		return fmt.Errorf("taking the mark off %s: %w", pgdata, err)
+	}
+	return syncDir(pgdata)
 }
 
 // removeMarker removes the marker in the volume's root alone.
@@ -284,18 +347,23 @@ func (v *Volume) removeMarker() error {
 func (*Volume) CheckWhole(pgdata string) error {
 	marked, err := hasMark(pgdata)
 	if err != nil {
-		return fmt.Errorf("looking for the mark of a first start on %s: %w", pgdata, err)
+		return err
 	}
 	if marked {
-		return unfinished(pgdata)
+		return unfinished(pgdata, pgdata)
 	}
 	return nil
 }
 
-// unfinished is the refusal of a database whose first start did not finish.
-// folders are those to empty.
-func unfinished(folders string) error {
-	return fmt.Errorf("the first start on this volume did not finish, so its database is not whole: empty %s, and start again", folders)
+// unfinished is the refusal of the database in pgdata when a first start
+// there did not finish. folders are those to empty. Nothing tells the first
+// start's database from one that was restored after the folder was emptied,
+// with no start in between: so the line says what keeps that one, before it
+// says to empty anything.
+func unfinished(pgdata, folders string) error {
+	return fmt.Errorf("the first start on this volume did not finish, and the database it left is not whole. "+
+		"If you have restored a database to %s since, do not empty it: move all that is in it to a new folder beside it, and set PGDATA to that one. "+
+		"If not, empty %s, and start again: %s", pgdata, folders, restored)
 }
 
 // RemoveStaleLocks removes the two lock files a server that was killed

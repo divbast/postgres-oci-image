@@ -162,19 +162,26 @@ files; and last, the marks' removal.
   an attribute because `initdb` wants the folder empty. A file system
   without attributes has the file alone
 - **A mark with files in the data folder is refused on every later start.**
-  An empty data folder takes the marker file away: `initdb` cleans up when PID 1
-  ends it with SIGINT, which a stop and a refused command line both do
+  An empty data folder loses both marks, at once when `initdb` has failed and
+  cleaned up, and at any later start, also one that is then refused: a
+  backup restored there next is a whole database
+- **No line may have an operator delete a database that is whole.** A backup
+  restored into a folder emptied by hand, with no start in between, still
+  finds the marks, and nothing tells it from a half-made one. So the refusal
+  says first how to keep a restored database, and only then what to empty,
+  and the README has a command for each
 - **The first start's server never listens where `health` looks**: a client
   that waits for a healthy container would connect, and be cut off
 - **`--pgdata` is `initdb`'s last argument**, after the operator's own, so
   that a `-D` of theirs cannot put the database where no lock and no mark is
 - **No password reaches the log.** The first start's server logs no
-  statements, whatever the command says. `log_min_error_statement=panic` and
-  `log_error_verbosity=terse` for that server and `VERBOSITY=terse` for
-  `psql` are all needed: each alone lets the text of a failing statement
-  through. `initdb`'s own server logs the statement that sets the password,
-  or its parse tree, when the operator has it do so, and `relay` cuts those
-  lines where the password starts
+  statements, whatever the command says: each setting that logs them, by
+  sample too, is turned off after the command's own words.
+  `log_min_error_statement=panic` and `log_error_verbosity=terse` for that
+  server and `VERBOSITY=terse` for `psql` are all needed: each alone lets
+  the text of a failing statement through. `initdb`'s own server logs the
+  statement that sets the password, or its parse tree, when the operator has
+  it do so, and `relay` cuts those lines where the password starts
 - **`listen_addresses` is `'*'` already**, from DHI's package. A test holds
   that, and nothing sets it
 - **A `.sql.gz` is read to its end twice**: before anything is made, since
@@ -241,8 +248,9 @@ itself. It is for `initdb` alone, never for the server.
   Containerfile copies nothing else of ci there. `cmd/divbast-ci-checkout`
   **never imports divbast/ci**: Renovate, whose clone has no `.ci`, runs it
   to get one. It is a byte-for-byte copy of ci's, which `just lint` checks.
-  `test/` is a module of its own, the acceptance suite, on ci's `harness`;
-  Renovate leaves it alone, and tidies it when ci's pin moves
+  `test/` is a module of its own, the acceptance suite, on ci's `harness`,
+  and the probe it empties a folder with; Renovate leaves it alone, and
+  tidies it when ci's pin moves
 
 ## Code quality
 

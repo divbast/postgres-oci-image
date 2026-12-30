@@ -94,9 +94,10 @@ file's end are left out. A variable and its `_FILE` form cannot both be set.
 - **The health check fails until the first start is done**, so nothing that
   waits for it connects too early.
 - **A first start that is stopped or fails** can leave a database that is
-  not whole. The container then refuses to start, and names the folder to
-  empty. Most mistakes in the settings, the init files' names and the
-  command are found before anything is made.
+  not whole, and the container then
+  [refuses to start](#a-first-start-that-did-not-finish). Most mistakes in
+  the settings, the init files' names and the command are found before
+  anything is made.
 
 **Shell commands in an init file do not work**, since there is no shell. `\!`
 and a command in backticks do nothing, **and the start does not stop**: a role
@@ -105,6 +106,28 @@ with no password. `\o |…` and `\copy … program` end the start. To read a
 password from a file, use the server's own function:
 
     DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;
+
+### A first start that did not finish
+
+The container refuses the database such a start has left, and names its
+folder. It refuses a good one too, if you emptied the folder by hand and
+restored a backup there before the next start: it cannot tell the two apart.
+**So do not empty the folder if you have restored a database to it.**
+
+The image has no shell, so both ways take another container. Stop the
+database's container first. These lines are for the default `PGDATA`; put your
+volume's name in.
+
+- **You have restored a database there:** move it to a new folder, and set
+  `PGDATA` to that, here `/var/lib/postgresql/19/restored`:
+
+      docker run --rm --user 65532:65532 --volume <volume>:/v docker.io/library/busybox sh -c 'umask 077 && mkdir /v/19/restored && mv /v/19/docker/* /v/19/restored && rmdir /v/19/docker'
+
+- **You have not:** delete the folder and the mark in the volume's root. If the
+  line in the log names a second folder, for the write-ahead log, empty that
+  too. Then start the container, or restore your backup first:
+
+      docker run --rm --user 65532:65532 --volume <volume>:/v docker.io/library/busybox rm -rf /v/19/docker /v/.divbast-first-start
 
 ## Upgrading
 
