@@ -260,7 +260,9 @@ new kinds of role setting, so compare the queries with `pg_dumpall.c` then.
 Renovate offers a new major on the Dependency Dashboard, and once approved it
 merges like any other update, so run the steps before that. For an image to run
 them with, change `PG_MAJOR` and the two names in `apt.toml`, each with no
-version after its `=`, and run `divbast-apt-lock` and `just build`.
+version after its `=`, and run `divbast-apt-lock` and `just build`. The tool takes
+the newest build DHI has, a beta or release candidate too, so see that `apt.toml`
+got a finished release before you approve.
 
 ## Where the shared parts live
 

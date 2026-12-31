@@ -6,9 +6,9 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "PostgreSQL's major version: ARG PG_MAJOR, and the README's image tags, data folders and package names, from PostgreSQL's own release tags. A release is tagged REL_19_0, and a beta or release candidate REL_19_BETA1 or REL_19_RC1, so extractVersion takes the major of a finished release and no other. A new minor of the same major changes nothing here: it comes with DHI's packages in apt.toml.",
+      "description": "PostgreSQL's major version: ARG PG_MAJOR, and the README's image tags, data folders, volume and package names, from PostgreSQL's own release tags. A release is tagged REL_19_0, and a beta or release candidate REL_19_BETA1 or REL_19_RC1, so extractVersion takes the major of a finished release and no other. The README's other numbers, such as the releases its upgrade steps were run from, are facts that stay, so a new place that has to follow the major needs one of the forms the pattern reads, which asks for two digits so that a container Compose names postgres-1 is not taken for a major. A new minor of the same major changes nothing here: it comes with DHI's packages in apt.toml.",
       "managerFilePatterns": ["/^Containerfile$/", "/^README\\.md$/"],
-      "matchStrings": ["(?:ARG PG_MAJOR=|\\(https://www\\.postgresql\\.org\\) |ghcr\\.io/divbast/postgres:|/var/lib/postgresql/|/v/|`postgresql-(?:client-)?)(?<currentValue>\\d+)"],
+      "matchStrings": ["(?:ARG PG_MAJOR=|postgresql\\.org\\) |divbast/postgres:|postgres(?:ql)?(?:-client)?[-/]|/v/)(?<currentValue>\\d{2,})"],
       "depNameTemplate": "postgres",
       "packageNameTemplate": "postgres/postgres",
       "datasourceTemplate": "github-tags",
@@ -27,17 +27,11 @@
   ],
   "packageRules": [
     {
-      "description": "A new PostgreSQL major moves the Containerfile, apt.toml and the README in one pull request, and waits for approval on the Dependency Dashboard: an operator has to move each database to it by hand. Until DHI has its packages the lock cannot be written, and the pull request fails. Once approved it merges when its checks pass, so CLAUDE.md says what to try first. The commands are those of divbast/renovate-config's rule for apt.toml, and this rule replaces that one here, since Renovate does not merge the two: divbast-apt-lock writes the packages' versions into apt.toml with the lock, so both files are committed.",
+      "description": "A new PostgreSQL major moves the Containerfile, apt.toml and the README in one pull request, and waits for approval on the Dependency Dashboard: an operator has to move each database to it by hand. Until DHI has its packages the lock cannot be written, and the pull request fails. Once approved it merges when its checks pass, so CLAUDE.md says what to try first. This rule sets no command: it relies on divbast/renovate-config's rule for apt.toml, whose task runs once for the whole branch and commits both apt.toml, where divbast-apt-lock fills in the two versions, and apt.lock.json.",
       "matchPackageNames": ["postgres/postgres"],
       "groupName": "PostgreSQL",
       "commitMessagePrefix": "build:",
-      "dependencyDashboardApproval": true,
-      "postUpgradeTasks": {
-        "commands": ["go run ./cmd/divbast-ci-checkout", "go -C .ci run ./cmd/divbast-apt-lock -C .."],
-        "fileFilters": ["apt.toml", "apt.lock.json"],
-        "executionMode": "branch",
-        "installTools": { "golang": {} }
-      }
+      "dependencyDashboardApproval": true
     },
     {
       "description": "Subject prefix for the crates of divbast-initdb.so, which are inputs of the image's build, as divbast/renovate-config gives the images. It has none for Cargo.",
