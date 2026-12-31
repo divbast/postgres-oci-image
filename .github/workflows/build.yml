@@ -107,12 +107,8 @@ jobs:
       # A second tag, PostgreSQL's major alone
       extra-tag-arg: PG_MAJOR
       description: PostgreSQL, hardened. Zero capabilities, read-only root, non-root, no shell
-      # Holds the image back until it is ready: divbast/ci rehearses for its
-      # template alone, so with this line the publish job fails, and nothing
-      # reaches ghcr.io. The first publish removes it.
-      rehearse: true
-    # Everything app-publish.yml's job asks for, rehearsing or not: a called
-    # job that asks for more than its caller grants fails.
+    # Everything app-publish.yml's job asks for: a called job that asks for
+    # more than its caller grants fails.
     permissions:
       contents: read
       packages: write # read ghcr.io to decide, and push there once it publishes

@@ -5,9 +5,9 @@
 
 PostgreSQL, for general use, in a container image that runs at zero
 Linux capabilities, with no new privileges, on a read-only root filesystem
-as uid 65532, with no shell. The image will be `ghcr.io/divbast/postgres`;
-nothing is published yet. PID 1, `divbast-postgres serve`, makes a database
-on an empty volume and starts the server on it.
+as uid 65532, with no shell. The image is `ghcr.io/divbast/postgres`. PID 1,
+`divbast-postgres serve`, makes a database on an empty volume and starts the
+server on it.
 
 The organisation's settings, rulesets and Renovate wiring live in
 `divbast/infra`.

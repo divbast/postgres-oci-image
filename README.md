@@ -10,11 +10,11 @@ official image's `POSTGRES_` variables and init files.
 [What differs from the official image](#what-differs-from-the-official-image)
 lists what it does not do.
 
-**The image is not published yet.** Until it is, build it yourself: log in
-with `docker login dhi.io`, since every image the build starts from is Docker
-Hardened, then run `just setup` and `just build`. That makes
-`localhost/postgres:dev`, which you put in place of
-`ghcr.io/divbast/postgres:19` below.
+| Tag | Follows |
+|---|---|
+| `ghcr.io/divbast/postgres:19` | the newest image of this major version. **Use this one** |
+| `ghcr.io/divbast/postgres:19.0` | the newest image of this minor version |
+| `ghcr.io/divbast/postgres:latest` | the newest image of all. One day that is the next major version, which does not start on your database until you [copy it](#upgrading) |
 
 ## Container Features
 
@@ -695,9 +695,9 @@ the same purpose, at one pinned release of it:
 - `build.yml` runs on every pull request, merge queue run, daily slot and
   button run: lint, the image built for amd64 and arm64, the acceptance
   suite against each under Docker and rootless Podman, and the scan. Its
-  `required` job is the one check `main`'s ruleset requires. From the daily
-  slot and the button it then calls the publish job, which fails until the
-  image is ready to publish.
+  `required` job is the one check `main`'s ruleset requires. A merge never
+  publishes: the daily slot publishes `main` when it has moved since the last
+  image, and the button, a run by hand from `main`, publishes at once.
 - `renovate.yml` runs Renovate every 6 hours, after every merge, and when
   CI finishes on one of its branches.
 - `stall.yml` fails, and GitHub emails you, when a Renovate pull request is
@@ -724,14 +724,14 @@ approval on the Dependency Dashboard first.
 
 - `just setup` fetches divbast/ci into `.ci/`, then installs the pinned
   toolchain.
-- `just build` builds the image, `localhost/postgres:dev`, without
-  verifying the images it builds from; `just ci-tools &&
+- `just build` builds the image, `localhost/postgres:dev`. Log in with
+  `docker login dhi.io` first, since every image it starts from is Docker
+  Hardened. It does not verify those; `just ci-tools &&
   .ci/bin/divbast-verify-images` does, with `DHI_USERNAME` and `DHI_TOKEN`
   set.
 - `just test` builds, then runs the acceptance suite against the image.
-- `just ci` runs every gate. Run it before committing. It needs a Docker daemon
-  logged in to dhi.io, [skopeo](https://github.com/containers/skopeo) on `PATH`,
-  and a fine-grained GitHub token in `GITHUB_TOKEN`, which divbast/ci's README
+- `just ci` runs every gate. Run it before committing. It needs
+  [skopeo](https://github.com/containers/skopeo) on `PATH`, and a fine-grained GitHub token in `GITHUB_TOKEN`, which divbast/ci's README
   describes.
 
 ## AI/LLM Disclosure
