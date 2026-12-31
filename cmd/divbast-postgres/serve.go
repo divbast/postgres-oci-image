@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -90,11 +91,7 @@ func serve(words []string) int {
 // prepare takes the volume and the database in pgdata for this container,
 // and leaves them ready for server, the server's command line, to start.
 func prepare(ctx context.Context, server []string, pgdata string) error {
-	mounts, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return err
-	}
-	err = errors.Join(volume.Mounted(volumeRoot, mounts), mounts.Close())
+	err := mounted(volume.Mounted, volumeRoot)
 	if err != nil {
 		return err
 	}
@@ -127,6 +124,15 @@ func prepare(ctx context.Context, server []string, pgdata string) error {
 	return volume.RemoveStaleLocks(pgdata, socketDir)
 }
 
+// mounted runs check, which looks for dir in the table of mounts.
+func mounted(check func(dir string, mountinfo io.Reader) error, dir string) error {
+	mounts, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	return errors.Join(check(dir, mounts), mounts.Close())
+}
+
 // takeDatabase takes the database in pgdata, which must be whole, for this
 // container. The folder comes first: a container whose first start is still
 // at work holds it, and is about to take the database.
@@ -146,6 +152,11 @@ func firstStart(ctx context.Context, v *volume.Volume, server []string) error {
 	if err != nil {
 		return err
 	}
+	if s.WALDir != "" {
+		if err := mounted(volume.WALMounted, s.WALDir); err != nil {
+			return err
+		}
+	}
 	return firststart.Run(ctx, &s, v, server, os.Environ())
 }
 
@@ -160,7 +171,7 @@ func passReloads(reloads <-chan os.Signal, pgdata string) {
 }
 
 // serverPID returns the process ID of the server on pgdata, by its lock
-// file, or 0 when there is none yet.
+// file, or 0 when there is none yet. PID 1 is this process, and no server.
 func serverPID(pgdata string) int {
 	text, err := os.ReadFile(filepath.Join(pgdata, "postmaster.pid")) //nolint:gosec // G304: the server's one lock file, on the volume
 	if err != nil {
@@ -168,10 +179,10 @@ func serverPID(pgdata string) int {
 	}
 	line, _, _ := strings.Cut(string(text), "\n")
 	pid, err := strconv.Atoi(line)
-	if err != nil {
+	if err != nil || pid <= 1 {
 		return 0
 	}
-	return max(pid, 0)
+	return pid
 }
 
 // health returns an error unless the server takes connections. The server

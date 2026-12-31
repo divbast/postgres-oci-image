@@ -65,6 +65,11 @@ func Load(env func(string) string) (Settings, error) {
 	if err != nil {
 		return Settings{}, fmt.Errorf("POSTGRES_INITDB_ARGS: %w", err)
 	}
+	if slices.ContainsFunc(args, func(word string) bool { return strings.HasPrefix(word, "-X") || strings.HasPrefix(word, "--wald") }) {
+		// There nobody sees that the folder is on no volume. initdb takes an
+		// option cut short too
+		return Settings{}, errors.New("POSTGRES_INITDB_ARGS names a folder for the write-ahead log: name it in POSTGRES_INITDB_WALDIR instead")
+	}
 	return Settings{
 		Data: env("PGDATA"), User: user, Password: password, Database: database,
 		InitdbArgs: args, WALDir: env("POSTGRES_INITDB_WALDIR"),

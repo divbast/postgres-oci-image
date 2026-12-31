@@ -88,6 +88,12 @@ func TestLoadRefuses(t *testing.T) {
 		"another method": {
 			map[string]string{"POSTGRES_PASSWORD": secret, "POSTGRES_HOST_AUTH_METHOD": "trust"}, "pg_hba.conf",
 		},
+		"a folder for the log": {
+			map[string]string{"POSTGRES_PASSWORD": secret, "POSTGRES_INITDB_ARGS": "-k --wald=/wal"}, "POSTGRES_INITDB_WALDIR",
+		},
+		"the same, in short": {
+			map[string]string{"POSTGRES_PASSWORD": secret, "POSTGRES_INITDB_ARGS": "-X /wal"}, "POSTGRES_INITDB_WALDIR",
+		},
 		"a quote with no end": {
 			map[string]string{"POSTGRES_PASSWORD": secret, "POSTGRES_INITDB_ARGS": "--set 'a=" + secret}, "POSTGRES_INITDB_ARGS",
 		},

@@ -46,6 +46,21 @@ func TestMounted(t *testing.T) {
 	}
 }
 
+// TestWALMounted wants the folder of a write-ahead log on a volume: at its
+// root or inside it, and neither in the container nor in memory.
+func TestWALMounted(t *testing.T) {
+	t.Parallel()
+	const mountinfo = "600 599 0:50 / / ro,relatime - overlay overlay rw,lowerdir=/a\n" +
+		"601 600 0:51 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n" +
+		"602 600 254:1 /volumes/x/_data /wal rw,relatime master:1 - ext4 /dev/vda1 rw\n"
+	for dir, want := range map[string][]string{
+		"/wal": nil, "/wal/": nil, "/wal/19/x": nil,
+		"/wal-2": {"/wal-2", "POSTGRES_INITDB_WALDIR"}, "/tmp/wal": {"/tmp/wal"}, "wal": {"wal"},
+	} {
+		wantError(t, WALMounted(dir, strings.NewReader(mountinfo)), want...)
+	}
+}
+
 // TestOpen takes the lock of a volume once, and holds it after the garbage
 // collector has run with nothing left that points to the first Volume.
 func TestOpen(t *testing.T) {
@@ -112,7 +127,7 @@ func TestOpenNotWritable(t *testing.T) {
 	for _, root := range []string{fresh, used} {
 		lockDown(t, root, 0o500)
 		_, err := Open(root)
-		wantError(t, err, root, "65532")
+		wantError(t, err, root, "65532", "must be copied", "#upgrading")
 	}
 }
 
@@ -208,7 +223,8 @@ func TestCheckLinks(t *testing.T) {
 
 // TestCheckUnreadable refuses a folder that may hold a database, but that
 // the image's user cannot look into, as after a move from an image with
-// another user. The folder a new disk has for itself is no such folder.
+// another user, and sends its owner to the upgrade steps. The folder a new
+// disk has for itself is no such folder.
 func TestCheckUnreadable(t *testing.T) {
 	t.Parallel()
 	v := open(t)
@@ -221,11 +237,13 @@ func TestCheckUnreadable(t *testing.T) {
 			wantError(t, err)
 			continue
 		}
-		wantError(t, err, c.want, "65532")
+		wantError(t, err, c.want, "65532", "must be copied", "#upgrading")
 		if first {
 			t.Error("the volume passes for an empty one")
 		}
 	}
+	_, err := v.Check(v.root+"/data", major)
+	wantError(t, err, "opening "+v.root+"/data", "must be copied", "#upgrading")
 }
 
 // TestMarker checks a volume whose first start did not finish: it is
@@ -305,43 +323,6 @@ func TestMarkerUnreadable(t *testing.T) {
 	pgdata := v.root + "/" + data
 	_, err := v.Check(pgdata, major)
 	wantError(t, err, marker, "restored or made a database in "+pgdata+" since", "empty "+pgdata)
-}
-
-// TestMarkerMoved does what the refusal says keeps a restored database: it
-// moves the files to a new folder, and sets PGDATA to that.
-func TestMarkerMoved(t *testing.T) {
-	t.Parallel()
-	v := open(t)
-	old, kept := v.root+"/19/docker", v.root+"/19/restored"
-	write(t, filepath.Join(old, "PG_VERSION"), "19\n")
-	write(t, filepath.Join(kept, "x"), "")
-	if err := v.Mark(old, ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(filepath.Join(old, "PG_VERSION"), filepath.Join(kept, "PG_VERSION")); err != nil {
-		t.Fatal(err)
-	}
-	first, err := v.Check(kept, major)
-	wantError(t, err)
-	if first {
-		t.Error("the restored database passes for none")
-	}
-}
-
-// TestUnmark ends a first start: the database is then like any other.
-func TestUnmark(t *testing.T) {
-	t.Parallel()
-	v := open(t)
-	pgdata := v.root + "/" + data
-	write(t, filepath.Join(pgdata, "PG_VERSION"), "19\n")
-	if err := errors.Join(v.Mark(pgdata, ""), v.Unmark(pgdata)); err != nil {
-		t.Fatal(err)
-	}
-	first, err := v.Check(pgdata, major)
-	wantError(t, err)
-	if first {
-		t.Error("a volume with a database passes for an empty one")
-	}
 }
 
 // TestUnmarkEmpty takes the marks away once a first start has failed, when

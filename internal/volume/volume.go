@@ -35,6 +35,11 @@ const versionName = "PG_VERSION"
 // upgrade is where a database of another major is sent.
 const upgrade = "see the upgrade steps in the README, https://github.com/divbast/postgres-oci-image#upgrading"
 
+// foreign is what to do with the files of an image with another user. A
+// chown looks like the way out, and would let the server start on indexes
+// that another C library has sorted.
+const foreign = "A database of another PostgreSQL image must be copied, and its files never given to this user: " + upgrade
+
 // restored is where the owner of a restored database is sent.
 const restored = "see the README, https://github.com/divbast/postgres-oci-image#a-first-start-that-did-not-finish"
 
@@ -48,33 +53,58 @@ type marker struct {
 	WAL  string `json:"wal,omitempty"`
 }
 
-// Mounted returns an error unless something is mounted at root, by
-// mountinfo, which has /proc/self/mountinfo's form. A database anywhere
-// else would be lost with the container.
-func Mounted(root string, mountinfo io.Reader) error {
+// mounts returns the type of the file system at each place something is
+// mounted, by mountinfo, which has /proc/self/mountinfo's form.
+func mounts(mountinfo io.Reader) (map[string]string, error) {
 	table, err := io.ReadAll(mountinfo)
 	if err != nil {
-		return fmt.Errorf("reading the table of mounts: %w", err)
+		return nil, fmt.Errorf("reading the table of mounts: %w", err)
+	}
+	types := map[string]string{}
+	for line := range strings.Lines(string(table)) {
+		// The fifth field is where it is mounted, with a space written as
+		// \040. The type follows a lone dash
+		place, kind, _ := strings.Cut(line, " - ")
+		if fields := strings.Fields(place); len(fields) >= 5 {
+			types[strings.ReplaceAll(fields[4], `\040`, " ")], _, _ = strings.Cut(kind, " ")
+		}
+	}
+	return types, nil
+}
+
+// Mounted returns an error unless something is mounted at root, by
+// mountinfo. A database anywhere else would be lost with the container.
+func Mounted(root string, mountinfo io.Reader) error {
+	types, err := mounts(mountinfo)
+	if err != nil {
+		return err
+	}
+	if _, ok := types[root]; ok {
+		return nil
 	}
 	old := root + "/data"
-	atOld := false
-	for line := range strings.Lines(string(table)) {
-		// The fifth field is where it is mounted
-		fields := strings.Fields(line)
-		if len(fields) < 5 {
-			continue
-		}
-		switch fields[4] {
-		case root:
-			return nil
-		case old:
-			atOld = true
-		}
-	}
-	if atOld {
+	if _, ok := types[old]; ok {
 		return fmt.Errorf("the volume is mounted at %s, the place for PostgreSQL 17 and older: mount it at %s", old, root)
 	}
 	return fmt.Errorf("no volume is mounted for the database: mount a volume at %s", root)
+}
+
+// WALMounted returns an error unless dir, the folder for the write-ahead
+// log, is on a volume, by mountinfo. A log in the container or in memory
+// would be lost with the container, and the database does not start
+// without it.
+func WALMounted(dir string, mountinfo io.Reader) error {
+	types, err := mounts(mountinfo)
+	if err != nil {
+		return err
+	}
+	for place, kind := range types {
+		rel, err := filepath.Rel(place, dir)
+		if err == nil && filepath.IsLocal(rel) && place != "/" && kind != "tmpfs" {
+			return nil
+		}
+	}
+	return fmt.Errorf("no volume is mounted for the write-ahead log: mount one at %s, or take POSTGRES_INITDB_WALDIR out to keep the log with the database", dir)
 }
 
 // Open takes the volume at root for this process, or returns an error when
@@ -84,7 +114,7 @@ func Mounted(root string, mountinfo io.Reader) error {
 func Open(root string) (*Volume, error) {
 	const readWriteEnter = 0o7
 	if err := syscall.Access(root, readWriteEnter); err != nil {
-		return nil, fmt.Errorf("%s is not writable by uid %d, which must own the volume: %w", root, uid, err)
+		return nil, fmt.Errorf("%s is not writable by uid %d, which a new volume must belong to: %w. %s", root, uid, err, foreign)
 	}
 	if _, err := lock(filepath.Join(root, lockName), syscall.O_RDWR|syscall.O_CREAT, "volume"); err != nil {
 		return nil, err
@@ -148,7 +178,11 @@ func lock(name string, flags int, what string) (fd int, err error) {
 	// gone they can still write
 	fd, err = syscall.Open(name, flags, 0o600)
 	if err != nil {
-		return -1, fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
+		err = fmt.Errorf("opening %s as uid %d: %w", name, uid, err)
+		if what == "database" && errors.Is(err, fs.ErrPermission) {
+			err = fmt.Errorf("%w. %s", err, foreign)
+		}
+		return -1, err
 	}
 	err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
@@ -263,7 +297,7 @@ func clean(pgdata string) (empty bool, err error) {
 func isEmpty(dir string) (bool, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+		return false, unreadable(err)
 	}
 	return len(entries) == 0, nil
 }
@@ -388,6 +422,11 @@ func RemoveStaleLocks(pgdata, socketDir string) error {
 	return nil
 }
 
+// unreadable is err, where it hides whether a database is there.
+func unreadable(err error) error {
+	return fmt.Errorf("uid %d cannot tell whether a database is there: %w. %s", uid, err, foreign)
+}
+
 // find looks for a database in dir and up to depth folders below it, and
 // returns the first folder that holds one, with its major. It follows a
 // symbolic link to a folder. A folder it cannot read is an error, since a
@@ -402,7 +441,7 @@ func find(dir string, depth int) (folder, major string, err error) {
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", "", fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+		return "", "", unreadable(err)
 	}
 	for _, e := range entries {
 		// A new ext4 disk has lost+found, which is root's alone
@@ -414,7 +453,7 @@ func find(dir string, depth int) (folder, major string, err error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // a link that leads nowhere
 		} else if err != nil {
-			return "", "", fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+			return "", "", unreadable(err)
 		}
 		if !info.IsDir() {
 			continue
@@ -434,7 +473,7 @@ func version(dir string) (string, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	} else if err != nil {
-		return "", fmt.Errorf("uid %d cannot tell whether a database is there: %w", uid, err)
+		return "", unreadable(err)
 	}
 	return strings.TrimSpace(string(text)), nil
 }

@@ -10,7 +10,8 @@ import (
 )
 
 // TestServerPID reads the server's process ID from its lock file, and none
-// where the file names no server: kill(2) takes 0 and below for a group.
+// where the file names no server: kill(2) takes 0 and below for a group, and
+// 1 is PID 1 itself.
 func TestServerPID(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -21,6 +22,7 @@ func TestServerPID(t *testing.T) {
 		{"57", 57},
 		{"", 0},
 		{"0\n", 0},
+		{"1\n", 0},
 		{"-57\n/var/lib/postgresql/19/docker\n", 0},
 		{"x\n57\n", 0},
 	} {
