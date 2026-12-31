@@ -122,13 +122,7 @@ volumes:
 ```
 
 An application in the same file connects to the host `postgres`, port 5432,
-as `app`. To have it wait until the database is ready, give it:
-
-```yaml
-    depends_on:
-      postgres:
-        condition: service_healthy
-```
+as `app`.
 
 ### Podman
 
@@ -168,6 +162,7 @@ As a Quadlet, in `~/.config/containers/systemd/postgres.container`:
 
 ```ini
 [Container]
+ContainerName=postgres
 Image=ghcr.io/divbast/postgres:19
 User=65532
 Group=65532
@@ -311,14 +306,16 @@ put your volume's name in.
   text differently, since their C libraries differ, and an index is stored
   sorted. After a `chown` the server starts and looks healthy, but its queries
   can miss rows, and a unique index can let the same value in twice.
-- **No just-in-time compiler (JIT).** See [Base](#base).
+- **No just-in-time compiler (JIT)**, and no LLVM with it. PostgreSQL has it
+  turned off by default since version 19, and runs every query without it.
 - **The contrib extensions are in the image, and 46 of the 47 work.**
   `pg_stash_advice` cannot be created: it needs a file, `pg_plan_advice.so`,
   that Docker Hardened Images' package lacks.
-- **`pgcrypto`'s old ciphers are off**, such as Blowfish (`bf`) and DES, as in
-  the official image. Use `aes`. If you have data in an old one, add
-  `-e OPENSSL_CONF=/usr/share/divbast-postgres/openssl-legacy.cnf` to the
-  `docker run` line. The server then accepts outdated ciphers for its TLS
+- **`pgcrypto`'s old ciphers are off**, as in the official image: `encrypt()`
+  with Blowfish (`bf`) or DES fails. Use `aes`. Password hashes are not
+  affected: `crypt()` with `gen_salt('bf')` works. If you have data in an old
+  cipher, add `-e OPENSSL_CONF=/usr/share/divbast-postgres/openssl-legacy.cnf`
+  to the `docker run` line. The server then accepts outdated ciphers for its TLS
   connections too, so it is better to encrypt the data again with `aes`, and
   then to take the variable out. While you need it,
   `-c ssl_ciphers='HIGH:!aNULL'` keeps them out of TLS.
@@ -358,26 +355,18 @@ gives a container 64 MiB of it. **Raise `--shm-size` (`shm_size` in Compose)
 together with `work_mem`**, or large queries fail with `could not resize
 shared memory segment … No space left on device`.
 
-This is what one join of two tables of five million rows took, with
-`max_parallel_workers_per_gather=4`:
-
-| `--shm-size` | Works with a `work_mem` of | Fails from |
-|---|---|---|
-| 64m | 4MB, the default | 8MB |
-| 256m, as in the examples | 16MB | 32MB |
-| 1g | 128MB, the most tried | – |
-
-Several such queries at once need more. Some engines, such as OrbStack, give
-far more than 64 MiB on their own, so test with `--shm-size` set.
+One join of two tables of five million rows failed from `work_mem=8MB` with
+64m, and from 32MB with 256m. Several such queries at once need more. Some
+engines, such as OrbStack, give far more than 64 MiB on their own, so test with
+`--shm-size` set.
 
 ### Stopping
 
 A stop ends every client's session, writes what is still in memory to the
-disk, and exits 0. An idle server took under 0.2 s, and one with 2 GB to
-write 2.7 s, on an Apple M5 Max. A slow disk takes much longer. Docker kills
-a container that is not done in 10 seconds, so the examples allow two
-minutes: allow more for a large `shared_buffers`. A server that was killed
-loses no committed row, but has to recover at its next start.
+disk, and exits 0. Docker kills a container that is not done in 10 seconds, so
+the examples allow two minutes: allow more for a slow disk or a large
+`shared_buffers`. A server that was killed loses no committed row, but has to
+recover at its next start.
 
 ### Health and starting
 
@@ -385,18 +374,14 @@ The image's health check, `divbast-postgres health`, passes once the server
 takes connections. It fails until the first start is done, so nothing that
 waits for it connects too early.
 
-A failed check counts only after 60 s, the start period. On an Apple M5 Max,
-a first start with init files took 2.1 to 2.5 s, and 3.0 to 3.7 s as amd64
-under emulation. With a tenth of one CPU, under emulation, it took 43 s.
-A large init file can take longer than the check allows. Do not have anything
-restart the container then: a first start that is cut off leaves a database
+A failed check counts only after 60 s, the start period. A large init file can
+take longer than the check allows. Do not have anything restart the container
+then: a first start that is cut off leaves a database
 [the container refuses](#a-first-start-that-did-not-finish).
 
 **A recovery after a kill can last longer than any start period.** The server
 goes through its write-ahead log first, and how much there is depends on what
-was written since the last checkpoint. On the same machine a server that had
-written 1.3 GB was back in 2.3 s, and one with `max_wal_size=16GB` and
-2.7 GB to go through in 11 s. If the check fails while the log says
+was written since the last checkpoint. If the check fails while the log says
 `redo in progress`, let the server finish. Do not have anything restart it,
 or it starts over.
 
@@ -456,6 +441,9 @@ make a secret `pgpass` from that line, and add
 `--secret pgpass,uid=65532,mode=0400`. PostgreSQL's programs do not use the
 file if others can read it.
 
+In Compose, write `docker compose exec -T` in the lines below in place of
+`docker exec` and `docker exec -i`.
+
 This backs up the database `app` to `app.dump` on the host, which only you can
 read. The last good backup stays until the new one is whole:
 
@@ -502,18 +490,17 @@ On a new server, make the roles first, and run the second command alone.
 
 ## Upgrading
 
-A new minor version, such as 19.1, needs nothing but the new image. These two
+A new minor version of PostgreSQL needs nothing but the new image. These two
 need a new database:
 
 - **a new major version**, since the image does not start on a database of
   another one;
-- **a move from the official image, also at the same major version**, since the
-  two can [sort text differently](#what-differs-from-the-official-image). The
-  steps build each index again. Never `chown` the old volume to use it here.
+- **a move from the official image, also at the same major version**
+  ([why](#what-differs-from-the-official-image)).
 
 You make a new container on a new volume, and copy the roles and the databases
-into it. The old database is only read, so you can go back. The steps were run
-to this image's 19.0 from the official image's 15.20, 18.7 and 19.0.
+into it. The old database is only read, so you can go back. The steps were run to
+PostgreSQL 19.0 in this image, from the official image's 15.20, 18.7 and 19.0.
 
 In them, the old container is `postgres`, the database to move is `app`, and the
 first role of both is `postgres`. If yours has another name, put it after each
@@ -622,53 +609,52 @@ container `postgres-new` and the volume `postgres-19-data`.
      docker.io/library/busybox sh -c 'rm /v/roles.sql /v/*.dump'
    ```
 
-7. Put the new volume in the old one's place.
-
-   With `docker run`: stop both containers, delete `postgres-new`, and keep the
-   old one under another name. Then start yours as [above](#docker), with
-   `-v postgres-19-data:/var/lib/postgresql`:
+7. Put the new volume in the old one's place. The first line keeps the old
+   container from starting by itself with the machine: it would take the port
+   back, and your applications would write to the old data. In Compose, put the
+   old container's name in place of `postgres`, as in step 2.
 
    ```bash
+   docker update --restart no postgres
    docker stop postgres-new postgres
    docker rm postgres-new
-   docker rename postgres postgres-old
    ```
 
-   In Compose: delete `postgres-new` with the first two lines above, without
-   `postgres` in them. Then change `compose.yaml`: the new image, the new
-   volume, and `external`, **without which Compose makes a new, empty volume**
-   with a name of its own. From the official image, take the whole file from
-   [above](#compose-with-a-role-for-your-application), with these changes:
+   With `docker run`: `docker rename postgres postgres-old`, then start yours as
+   [above](#docker), with `-v postgres-19-data:/var/lib/postgresql`.
+
+   In Compose: change `compose.yaml` to the new image and the volume
+   `postgres-19-data`, and give that `external`, **without which Compose makes a
+   new, empty volume** with a name of its own. From the official image, take the
+   whole file from [above](#compose-with-a-role-for-your-application), with these
+   changes. Then start the database alone, with `docker compose up -d postgres`.
 
    ```yaml
-   services:
-     postgres:
-       image: ghcr.io/divbast/postgres:19
-       volumes:
-         - postgres-19-data:/var/lib/postgresql
-         - ./init:/docker-entrypoint-initdb.d:ro
    volumes:
      postgres-19-data:
        external: true
    ```
 
-   Start the database alone, with `docker compose up -d postgres`.
-
 8. **Before you start your applications, make sure that this container has your
-   data**, with the name of a table of yours:
+   data**: run step 6's count once more, with `postgres` in place of
+   `postgres-new` and without `--host=postgres`. In Compose, begin it with
+   `docker compose exec postgres`.
 
-   ```bash
-   docker exec -it postgres psql --username=postgres --dbname=app --command="SELECT count(*) FROM <table>"
-   ```
-
-   In Compose, begin the line with `docker compose exec postgres`. Keep the old
-   volume until your applications have worked for a while.
+   Keep the old volume until your applications have worked for a while. The old
+   container and the network can go before it: `docker rm postgres-old`, which
+   Compose has done for its own, then `docker network rm postgres-upgrade`.
 
 **With rootless Podman**, a running container cannot join a network. In step 2,
 make the network, delete the old container, which keeps its named volume, and
 start it again with `--network postgres-upgrade`. For the new one, take the line
 [above](#podman) with `--name postgres-new`, that network and the new volume, and
 without `-p`. The other steps are the same, with `podman` in place of `docker`.
+
+**With a Quadlet**, systemd makes the container again at each start, so make the
+changes to the old one in its file, then run `systemctl --user daemon-reload` and
+`systemctl --user restart postgres`: `Network=postgres-upgrade` in step 2, and in
+step 7, once `postgres-new` is deleted, the new volume in place of the old one and
+no `Network`.
 
 What the steps leave out:
 
@@ -700,15 +686,6 @@ build is a DHI image, pinned by digest, and CI builds nothing until it has
 checked Docker's signature on each. `apt.lock.json` names every package at
 its exact build, with its sha256. `/var/lib/dpkg/status.d` lists each one,
 so a scanner sees it.
-
-The image leaves out PostgreSQL's just-in-time compiler, and LLVM with it.
-PostgreSQL 19 has it turned off by default, and runs every query without
-it.
-
-`initdb` starts its programs through a shell, which this image does not
-have. A small library, `divbast-initdb.so`, from `initdb-shim/`, stands in
-for the shell while `initdb` runs. It starts the image's own `postgres`, and
-`locale -a`, and refuses every other command.
 
 ## The pipeline
 
@@ -745,24 +722,17 @@ approval on the Dependency Dashboard first.
 
 ## Development
 
-- `just setup` fetches divbast/ci into `.ci/` at the commit the workflows
-  pin, then installs the pinned toolchain from `mise.toml`.
+- `just setup` fetches divbast/ci into `.ci/`, then installs the pinned
+  toolchain.
 - `just build` builds the image, `localhost/postgres:dev`, without
   verifying the images it builds from; `just ci-tools &&
   .ci/bin/divbast-verify-images` does, with `DHI_USERNAME` and `DHI_TOKEN`
   set.
-- `just test` builds, then runs the acceptance suite against the image,
-  under `ENGINE`, docker unless it says podman.
-- `just lint` runs every lint gate, and needs a running Docker daemon
-  logged in to dhi.io, for `docker build --check`.
-- `just archive`, then `just scan`, scans the image. The scan reads the
-  published image with [skopeo](https://github.com/containers/skopeo),
-  which must be on `PATH`.
-- `just ci` runs every gate, the scan included. Run it before committing.
-
-The recipes that call GitHub, pinact's and zizmor's, read a fine-grained
-personal access token from `GITHUB_TOKEN`: divbast/ci's README says which,
-and how to pass it.
+- `just test` builds, then runs the acceptance suite against the image.
+- `just ci` runs every gate. Run it before committing. It needs a Docker daemon
+  logged in to dhi.io, [skopeo](https://github.com/containers/skopeo) on `PATH`,
+  and a fine-grained GitHub token in `GITHUB_TOKEN`, which divbast/ci's README
+  describes.
 
 ## AI/LLM Disclosure
 
