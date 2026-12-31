@@ -70,8 +70,9 @@ docker exec -it postgres psql --username=postgres
 ```
 
 - **The volume is required**, and the container does not start without it. A
-  new named volume, as above, works as it is. A folder of the host's must
-  belong to uid 65532: `sudo chown 65532:65532 <folder>`.
+  new named volume, as above, works as it is. A new folder of the host's must
+  belong to uid 65532: `sudo chown 65532:65532 <folder>`. **Never do that to
+  a database of the official image**: [copy it](#upgrading) instead.
 - **The port is published on the host's loopback alone** here. Before you
   publish it further, turn on [TLS](#encrypted-connections).
 - **`--shm-size` and `--stop-timeout`** are explained under
@@ -131,8 +132,11 @@ as `app`. To have it wait until the database is ready, give it:
 
 ### Podman
 
+Podman keeps the password as a secret of its own, so you need no file. These
+lines work with rootless Podman:
+
 ```bash
-podman secret create postgres_password ./secrets/postgres_password
+openssl rand -hex 24 | podman secret create postgres_password -
 podman run -d --name postgres \
   --cap-drop ALL --read-only --read-only-tmpfs=false \
   --security-opt no-new-privileges \
@@ -146,6 +150,13 @@ podman run -d --name postgres \
   --health-cmd '["/usr/local/bin/divbast-postgres","health"]' \
   --health-start-period 60s \
   ghcr.io/divbast/postgres:19
+```
+
+Show the password, then open `psql`, which asks for it:
+
+```bash
+podman secret inspect --showsecret --format '{{.SecretData}}' postgres_password
+podman exec -it postgres psql --username=postgres
 ```
 
 `--read-only-tmpfs=false`, `--health-cmd` and `--health-start-period` are
@@ -186,8 +197,9 @@ WantedBy=default.target
 `POSTGRES_PASSWORD` works too, but a password in a variable stays readable
 for as long as the container exists: `docker inspect` shows it, and a
 superuser of the database can read it from PID 1's environment. A superuser
-can read the files too, but those can go once the first start is done, since
-later starts do not read them.
+can read the files too. Later starts do not read them, so with the
+`docker run` line above you can delete them once the first start is done.
+Compose and Podman need them for each new container.
 
 ## The first start
 
@@ -227,8 +239,6 @@ file's end are left out. A variable and its `_FILE` form cannot both be set.
   statement that failed and never its text, since that can hold a password.
 - **`\connect` to another role fails** in an init file, since the socket asks
   for that role's password. Use `SET ROLE`.
-- **The health check fails until the first start is done**, so nothing that
-  waits for it connects too early.
 - **A first start that is stopped or fails** can leave a database that is
   not whole, and the container then
   [refuses to start](#a-first-start-that-did-not-finish). Most mistakes in
@@ -239,9 +249,8 @@ file's end are left out. A variable and its `_FILE` form cannot both be set.
 and a command in backticks do nothing, **and the start does not stop**: a role
 whose password comes from `` \set pw `cat /run/secrets/app_password` `` is made
 with no password. `\o |…` and `\copy … program` end the start. To read a
-password from a file, use the server's own function:
-
-    DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;
+password from a file, use the `DO` line of
+[`init/10-app.sql`](#compose-with-a-role-for-your-application).
 
 ### A first start that did not finish
 
@@ -285,22 +294,34 @@ put your volume's name in.
 
 - **Never set `archive_command`.** Each try fails, and the server keeps every
   file of its write-ahead log until the disk is full. PostgreSQL's own module
-  needs no shell. With a volume at `/var/lib/postgresql-wal`, a folder the
-  image has ready:
-  `-c archive_mode=on -c archive_library=basic_archive -c basic_archive.archive_directory=/var/lib/postgresql-wal`.
-- **Every connection needs a password**, over the Unix socket too, so `psql`
-  run with `docker exec` asks for it. The official image lets the socket in
-  without one.
-- **The default locale is PostgreSQL's own `C.UTF-8`**, not `en_US.UTF-8`.
+  needs no shell. Make a folder for the archive, best on another disk, give it
+  to uid 65532, and mount it at `/archive`:
+  `-c archive_mode=on -c archive_library=basic_archive -c basic_archive.archive_directory=/archive`.
+  **Never name the write-ahead log's own folder there**, such as
+  `/var/lib/postgresql-wal`: the server then deletes what it says it has
+  archived.
+- **Every connection needs a password**, over the Unix socket too. The
+  official image lets the socket in without one.
+- **The default locale is `C.UTF-8`**, not `en_US.UTF-8`.
 - **The user is uid 65532**, and the image runs as no other. The official
-  image's is 999, or 70 on Alpine, so it cannot share a volume with this
-  one.
+  image's is 999, or 70 on Alpine.
+- **A volume of the official image does not work here, not even one of the same
+  major version.** To move from it, always use the steps under
+  [Upgrading](#upgrading), and never `chown` its volume. The two images can sort
+  text differently, since their C libraries differ, and an index is stored
+  sorted. After a `chown` the server starts and looks healthy, but its queries
+  can miss rows, and a unique index can let the same value in twice.
 - **No just-in-time compiler (JIT).** See [Base](#base).
 - **The contrib extensions are in the image, and 46 of the 47 work.**
   `pg_stash_advice` cannot be created: it needs a file, `pg_plan_advice.so`,
-  that Docker Hardened Images' package lacks. `pgcrypto` has its old
-  ciphers, such as Blowfish and DES, turned on, which the official image
-  leaves off.
+  that Docker Hardened Images' package lacks.
+- **`pgcrypto`'s old ciphers are off**, such as Blowfish (`bf`) and DES, as in
+  the official image. Use `aes`. If you have data in an old one, add
+  `-e OPENSSL_CONF=/usr/share/divbast-postgres/openssl-legacy.cnf` to the
+  `docker run` line. The server then accepts outdated ciphers for its TLS
+  connections too, so it is better to encrypt the data again with `aes`, and
+  then to take the variable out. While you need it,
+  `-c ssl_ciphers='HIGH:!aNULL'` keeps them out of TLS.
 - **`docker run <image> version` does not print the version**: words after
   the image's name are the server's own arguments. Use
   `docker exec postgres divbast-postgres version`, or, with no container,
@@ -361,12 +382,15 @@ loses no committed row, but has to recover at its next start.
 ### Health and starting
 
 The image's health check, `divbast-postgres health`, passes once the server
-takes connections. It fails while the first start runs, so nothing that waits
-for it connects too early.
+takes connections. It fails until the first start is done, so nothing that
+waits for it connects too early.
 
 A failed check counts only after 60 s, the start period. On an Apple M5 Max,
 a first start with init files took 2.1 to 2.5 s, and 3.0 to 3.7 s as amd64
 under emulation. With a tenth of one CPU, under emulation, it took 43 s.
+A large init file can take longer than the check allows. Do not have anything
+restart the container then: a first start that is cut off leaves a database
+[the container refuses](#a-first-start-that-did-not-finish).
 
 **A recovery after a kill can last longer than any start period.** The server
 goes through its write-ahead log first, and how much there is depends on what
@@ -426,37 +450,91 @@ mode 0400:
 *:*:*:postgres:<the password>
 ```
 
-Then one line backs up one database to a file on the host:
+The `docker run` line above mounts the whole folder, so the container has the
+file at once. In Compose, add `pgpass` to both lists of `secrets`. With Podman,
+make a secret `pgpass` from that line, and add
+`--secret pgpass,uid=65532,mode=0400`. PostgreSQL's programs do not use the
+file if others can read it.
+
+This backs up the database `app` to `app.dump` on the host, which only you can
+read. The last good backup stays until the new one is whole:
+
+```bash
+(umask 077 && docker exec -e PGPASSFILE=/run/secrets/pgpass postgres \
+  pg_dump --username=postgres --format=custom app > app.dump.new &&
+  mv app.dump.new app.dump)
+```
+
+Keep to `--format=custom`. `--format=tar` fails on a table that does not fit in
+`/tmp`.
+
+**A backup you have not read is not one yet.** This reads all of it, and
+changes nothing:
+
+```bash
+docker exec -i postgres pg_restore --file=/dev/null < app.dump
+```
+
+`pg_dump` leaves out the roles. To back them up, run the first command of
+[step 3](#upgrading) with `docker exec -e PGPASSFILE=/run/secrets/pgpass
+postgres` in front, without `--host` and `--output`, and send what it prints to
+a file in the same way.
+
+**To restore**, stop your applications. Rename the database you have, so that
+it is still there if the restore fails, and restore the backup beside it. The
+volume needs room for both:
 
 ```bash
 docker exec -e PGPASSFILE=/run/secrets/pgpass postgres \
-  pg_dump --username=postgres --format=custom app > app.dump
+  psql --username=postgres --command="ALTER DATABASE app RENAME TO app_before" &&
+docker exec -i -e PGPASSFILE=/run/secrets/pgpass postgres \
+  pg_restore --username=postgres --dbname=template1 --create --exit-on-error < app.dump
 ```
 
-`pg_dump` leaves out the roles. [Upgrading](#upgrading) has the queries that
-write them down, and the `pg_restore` line that reads such a file.
+If the rename fails, nothing has changed: something is still connected to `app`.
+If `pg_restore` fails, `app_before` holds all you had, and `app` a part of the
+backup. **Only when `psql --list` shows `app_before`**, delete that part with
+`dropdb --username=postgres app`, and run the second command again or rename
+`app_before` back. Once you are sure of the restored database, delete
+`app_before` in the same way.
+
+On a new server, make the roles first, and run the second command alone.
 
 ## Upgrading
 
-A new minor version, such as 19.1, needs nothing but the new image. **A new
-major version needs a new database**, and the image does not start on one of
-another major. You make a new container on a new volume, and copy the roles
-and the databases into it. The old database is only read, so you can go back.
+A new minor version, such as 19.1, needs nothing but the new image. These two
+need a new database:
 
-The steps work from PostgreSQL 16 or newer, from the official image too. They
-were run from its 18.7 to this image's 19.0. In them, the old container is
-`postgres`, the database to move is `app`, and both containers have the same
-first role, `postgres`. Each command asks for the password. The new container
-needs room on its volume for the database twice.
+- **a new major version**, since the image does not start on a database of
+  another one;
+- **a move from the official image, also at the same major version**, since the
+  two can [sort text differently](#what-differs-from-the-official-image). The
+  steps build each index again. Never `chown` the old volume to use it here.
+
+You make a new container on a new volume, and copy the roles and the databases
+into it. The old database is only read, so you can go back. The steps were run
+to this image's 19.0 from the official image's 15.20, 18.7 and 19.0.
+
+In them, the old container is `postgres`, the database to move is `app`, and the
+first role of both is `postgres`. If yours has another name, put it after each
+`--username=`, and give the new container the same `POSTGRES_USER`. A command
+with `--host=postgres` asks for the old server's password, any other for the new
+one's. The new volume needs room for the database twice.
+
+A command that failed can be run again. To begin again before step 7, delete the
+container `postgres-new` and the volume `postgres-19-data`.
 
 1. Stop your applications, so that nothing more is written.
 
-2. Put the old container on a network with the new one, and start that, with no
-   init files:
+2. Put the old container on a network with the new one. In Compose, the old
+   one's name is not `postgres` but the one `docker compose ps` shows, such as
+   `myapp-postgres-1`: put that at the end of the second line. Then start the
+   new one, with no init files. Its password file is the one made
+   [above](#docker).
 
    ```bash
    docker network create postgres-upgrade
-   docker network connect postgres-upgrade postgres
+   docker network connect --alias postgres postgres-upgrade postgres
    docker run -d --name postgres-new --network postgres-upgrade \
      --cap-drop ALL --read-only \
      --security-opt no-new-privileges \
@@ -465,7 +543,7 @@ needs room on its volume for the database twice.
      --shm-size 256m --stop-timeout 120 \
      -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
      -v "$PWD/secrets:/run/secrets:ro" \
-     -v postgres-new-data:/var/lib/postgresql \
+     -v postgres-19-data:/var/lib/postgresql \
      ghcr.io/divbast/postgres:19
    ```
 
@@ -484,26 +562,32 @@ needs room on its volume for the database twice.
   FROM pg_authid WHERE left(rolname, 3) <> 'pg_' AND rolname <> current_user" \
      --command="SELECT format('ALTER ROLE %I SET %I TO %s;', rolname, name,
   CASE WHEN name IN ('search_path', 'temp_tablespaces', 'local_preload_libraries', 'session_preload_libraries')
-  THEN value ELSE quote_literal(value) END)
+  THEN array_to_string(array_replace(string_to_array(value, ', '), repeat(chr(34), 2), quote_literal('')), ', ')
+  ELSE quote_literal(value) END)
   FROM pg_roles, unnest(rolconfig) AS line, split_part(line, '=', 1) AS name,
   substr(line, length(name) + 2) AS value" \
      --command="SELECT format('GRANT %I TO %I WITH ADMIN %s, INHERIT %s, SET %s;', r.rolname, m.rolname,
-  admin_option::text, inherit_option::text, set_option::text)
-  FROM pg_auth_members JOIN pg_roles AS r ON r.oid = roleid JOIN pg_roles AS m ON m.oid = member
+  admin_option::text, coalesce(to_jsonb(a)->>'inherit_option', m.rolinherit::text),
+  coalesce(to_jsonb(a)->>'set_option', 'true'))
+  FROM pg_auth_members AS a JOIN pg_roles AS r ON r.oid = roleid JOIN pg_roles AS m ON m.oid = member
   WHERE left(m.rolname, 3) <> 'pg_'"
    ```
 
-   Then make them in the new database:
+   Then make them in the new database. If this fails, it has made none:
 
    ```bash
    docker exec -it postgres-new psql --username=postgres \
-     --no-psqlrc --set=ON_ERROR_STOP=1 --quiet --file=/var/lib/postgresql/roles.sql
+     --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction --quiet \
+     --file=/var/lib/postgresql/roles.sql
    ```
 
 4. Copy the database. Do both commands again for each other database, with its
-   name in place of `app`. `docker exec -it postgres psql --username=postgres
-   --list` shows them all; leave out `template0` and `template1`, and
-   `postgres` if you keep nothing in it.
+   name in place of `app`. `docker exec -it postgres-new psql --host=postgres
+   --username=postgres --list` shows them all; leave out `template0` and
+   `template1`, and `postgres` if you keep nothing in it.
+
+   The second command first deletes the database `app` in the **new**
+   container, if it is there. Never run it in the old one.
 
    ```bash
    docker exec -it postgres-new pg_dump --host=postgres --username=postgres \
@@ -513,9 +597,6 @@ needs room on its volume for the database twice.
      --exit-on-error /var/lib/postgresql/app.dump
    ```
 
-   The second command first drops a database of that name in the new
-   container, so you can run it again after an error.
-
 5. Have the new server count what is in its tables, or its first queries are
    slow:
 
@@ -523,27 +604,92 @@ needs room on its volume for the database twice.
    docker exec -it postgres-new vacuumdb --username=postgres --all --analyze-only
    ```
 
-6. Delete the two files, one of which holds the passwords' hashes:
+6. Check that everything is there. This counts the rows of each table in the old
+   database. Run it again without `--host=postgres` for the new one, and compare:
 
    ```bash
-   docker run --rm --user 65532:65532 --volume postgres-new-data:/v \
-     docker.io/library/busybox rm /v/roles.sql /v/app.dump
+   docker exec -it postgres-new psql --host=postgres --username=postgres --dbname=app \
+     --command="SELECT oid::regclass AS table, substring(query_to_xml(format('SELECT count(*) FROM %s',
+     oid::regclass), true, true, '')::text FROM '<count>([0-9]+)') AS rows FROM pg_class
+     WHERE relkind = 'r' AND relnamespace::regnamespace::text NOT IN ('pg_catalog', 'information_schema')
+     ORDER BY relname"
    ```
 
-7. Stop and remove both containers. Start yours as before, with the new image
-   and the volume `postgres-new-data`. Keep the old volume until you are sure.
+   Then delete the files, one of which holds the passwords' hashes:
+
+   ```bash
+   docker run --rm --user 65532:65532 --volume postgres-19-data:/v \
+     docker.io/library/busybox sh -c 'rm /v/roles.sql /v/*.dump'
+   ```
+
+7. Put the new volume in the old one's place.
+
+   With `docker run`: stop both containers, delete `postgres-new`, and keep the
+   old one under another name. Then start yours as [above](#docker), with
+   `-v postgres-19-data:/var/lib/postgresql`:
+
+   ```bash
+   docker stop postgres-new postgres
+   docker rm postgres-new
+   docker rename postgres postgres-old
+   ```
+
+   In Compose: delete `postgres-new` with the first two lines above, without
+   `postgres` in them. Then change `compose.yaml`: the new image, the new
+   volume, and `external`, **without which Compose makes a new, empty volume**
+   with a name of its own. From the official image, take the whole file from
+   [above](#compose-with-a-role-for-your-application), with these changes:
+
+   ```yaml
+   services:
+     postgres:
+       image: ghcr.io/divbast/postgres:19
+       volumes:
+         - postgres-19-data:/var/lib/postgresql
+         - ./init:/docker-entrypoint-initdb.d:ro
+   volumes:
+     postgres-19-data:
+       external: true
+   ```
+
+   Start the database alone, with `docker compose up -d postgres`.
+
+8. **Before you start your applications, make sure that this container has your
+   data**, with the name of a table of yours:
+
+   ```bash
+   docker exec -it postgres psql --username=postgres --dbname=app --command="SELECT count(*) FROM <table>"
+   ```
+
+   In Compose, begin the line with `docker compose exec postgres`. Keep the old
+   volume until your applications have worked for a while.
+
+**With rootless Podman**, a running container cannot join a network. In step 2,
+make the network, delete the old container, which keeps its named volume, and
+start it again with `--network postgres-upgrade`. For the new one, take the line
+[above](#podman) with `--name postgres-new`, that network and the new volume, and
+without `-p`. The other steps are the same, with `podman` in place of `docker`.
 
 What the steps leave out:
 
 - the server's own settings, from `ALTER SYSTEM`, `postgresql.conf` and
   `pg_hba.conf`;
-- tablespaces, replication slots, and comments and rights on settings
-  (`GRANT SET ON PARAMETER`);
+- tablespaces, replication slots, comments on roles, rights on settings
+  (`GRANT SET ON PARAMETER`), and what you have put into `template1`;
 - the old passwords stored as MD5: such a role is copied, but cannot log in
-  until you give it its password again;
-- a database whose locale is one of glibc's that the image does not have, such
-  as `de_DE.utf8`: `pg_restore` stops on it. The image has `en_US.UTF-8` and
-  `C.UTF-8`.
+  until you give it its password again.
+
+`pg_restore` stops on a database that needs what the image does not have:
+
+- an extension from outside PostgreSQL, such as `pgvector`;
+- one of glibc's locales other than `en_US.UTF-8` and `C.UTF-8`, such as
+  `de_DE.utf8`.
+
+**A copied database keeps its locale.** If that is one of glibc's, as in the
+official image, a later image can sort text differently, and the server then
+warns of a `collation version mismatch`. Connect to that database, and run
+`REINDEX DATABASE app` and then
+`ALTER DATABASE app REFRESH COLLATION VERSION`.
 
 ## Base
 

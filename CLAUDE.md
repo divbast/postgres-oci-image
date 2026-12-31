@@ -87,8 +87,10 @@ work ran. amd64 is emulated there.
 
 - **`/tmp` is 16 MiB.** A first start with an archive that unpacks to 20 MiB
   works with 8 KiB, and fails with 4 KiB. After it, `/tmp` holds the socket and
-  its lock file, one page. PostgreSQL's own temporary files are on the volume.
-  The rest is room to spare, and the suite runs with the same size
+  its lock file, one page. The server's own temporary files are on the volume.
+  `pg_dump --format=tar` puts each table there, and fails on one that does not
+  fit: the README says to use `--format=custom`. The suite runs with the same
+  size
 - **The start period is 60 s**, over the slowest first start above. Too short
   only marks a slow container unhealthy, and too long hides a broken one. No
   start period covers every recovery: its length depends on the log written
@@ -247,11 +249,12 @@ itself. It is for `initdb` alone, never for the server.
 
 ### The README's upgrade steps
 
-`TestUpgrade` runs them between two containers, and checks that the README has
-each command word for word, but for line breaks. The SQL and the arguments are
-the test's: change them there first, and then in the README. Both containers
-run one image, so the test does not show a move between majors: run the steps
-by hand from the last major to a new one. `pg_dump` and `pg_dumpall` can write
+`TestUpgrade` runs steps 3 to 5 between two containers, and checks that the
+README has those five commands, in that order and word for word but for line
+breaks. The SQL and the arguments are the test's: change them there first, and
+then in the README. The other steps, and those for Compose and Podman, no test
+holds. Both containers run one image, so the test does not show a move between
+majors: run all the steps by hand from the last major to a new one. `pg_dump` and `pg_dumpall` can write
 new kinds of role setting, so compare the queries with `pg_dumpall.c` then.
 
 ## Where the shared parts live
