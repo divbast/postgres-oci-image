@@ -114,7 +114,7 @@ checks Docker's signature on each before anything is built:
   none of them: `allow_unmet` in `apt.toml` lists each such relation, and
   `divbast-apt-lock` fails on one that is missing from the list, or that is
   met
-- **`prune`** runs `build/prune.sh`: it keeps the two PostgreSQL packages,
+- **`prune`** runs ci's `prune`: it keeps the two PostgreSQL packages,
   four packages the Containerfile names because only `dlopen` or a data
   file leads to them, and every package that ships a library a kept file
   loads. `-x` deletes `llvmjit.so`, so LLVM and what only LLVM loads fall
@@ -131,8 +131,9 @@ checks Docker's signature on each before anything is built:
   `io.github.divbast.scan.sboms` label names, lists the crates, since no
   scanner sees them. A warning of clippy's does not fail the build, so that
   a new lint holds no Rust update back: fix it when you see one
-- **`libcheck`** puts the tree together, traces every ELF file with the
-  runtime's loader, fails on a setuid or setgid file, and runs
+- **`libcheck`** puts the tree together, runs ci's `libcheck`, which traces
+  every ELF file with the runtime's loader and fails on a setuid or setgid
+  file, and runs
   `build/check-imports.sh`, which fails when `initdb` stops calling `popen`
   or `system`. The image takes the tree
   from here alone
@@ -332,8 +333,8 @@ got a finished release before you approve.
   that runs it against fixtures and sees each way it can fail fail. It
   never matches with `grep -q` or `head` at the end of a pipe: under
   `pipefail`, the writer they stop reading from fails the pipeline
-- `build/prune.sh` and its test are the chromium image's too, but for a few
-  lines. A fix to one goes to both
+- `prune` and `libcheck` are divbast/ci's, in its `share/closure/`, with
+  their test: a fix to either is made there
 - A test suite that has never failed proves nothing. When adding a check, prove
   it can fail before trusting it. Add no test for what a gate already
   catches, and none that depends on timing or the network

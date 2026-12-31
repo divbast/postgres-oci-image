@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
 
+// Package build tests the scripts the Containerfile's stages run.
 package build
 
 import (
@@ -11,6 +12,34 @@ import (
 	"strings"
 	"testing"
 )
+
+// result is how a script ended, and what it wrote.
+type result struct {
+	code           int
+	stdout, stderr string
+}
+
+// errorLines returns the ERROR lines on stderr.
+func (r result) errorLines() []string {
+	var lines []string
+	for line := range strings.Lines(r.stderr) {
+		if strings.HasPrefix(line, "ERROR: ") {
+			lines = append(lines, strings.TrimSpace(line))
+		}
+	}
+	return lines
+}
+
+// write writes data to path, making its directories.
+func write(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // check runs script on a file of which readelf, a stand-in, prints what
 // elf holds for each option.
