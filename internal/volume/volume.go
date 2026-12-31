@@ -250,6 +250,12 @@ func clean(pgdata string) (empty bool, err error) {
 	if err != nil || !empty {
 		return false, err
 	}
+	// Looked for first: taking a mark off needs the right to write, also
+	// where there is none, and a folder Docker made for a mount is root's
+	marked, err := hasMark(pgdata)
+	if err != nil || !marked {
+		return err == nil, err
+	}
 	return true, takeOff(pgdata)
 }
 

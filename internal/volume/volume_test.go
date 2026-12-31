@@ -275,6 +275,26 @@ func TestMarker(t *testing.T) {
 	}
 }
 
+// TestMarkerFolderOfRoot has the marker name an empty folder that the image's
+// user cannot write to. Docker leaves one where it mounted a volume that is
+// not mounted any more. It never had a mark, so there is none to take off.
+// Shows nothing on a Mac, where a folder never has a mark.
+func TestMarkerFolderOfRoot(t *testing.T) {
+	t.Parallel()
+	v := open(t)
+	left := filepath.Join(v.root, "19", "docker")
+	if err := os.MkdirAll(left, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(v.root, ".divbast-first-start"), `{"data":"`+left+`"}`)
+	lockDown(t, left, 0o500)
+	first, err := v.Check(filepath.Join(v.root, "db"), major)
+	wantError(t, err)
+	if !first {
+		t.Error("the volume passes for one with a database")
+	}
+}
+
 // TestMarkerUnreadable names the marker and the database's folder, and
 // what keeps a restored database.
 func TestMarkerUnreadable(t *testing.T) {
