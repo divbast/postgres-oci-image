@@ -132,9 +132,10 @@ checks Docker's signature on each before anything is built:
   `build/check-imports.sh`, which fails when `initdb` stops calling `popen`
   or `system`. The image takes the tree
   from here alone
-- The final stage adds `openssl.cnf`, which turns on OpenSSL's **legacy
-  provider**. The package ships the provider, and nothing loads it without that
-  file: `pgcrypto` then has no Blowfish and no DES. `TestTools` holds it
+- The final stage adds `openssl-legacy.cnf`, which turns on OpenSSL's **legacy
+  provider**, for `pgcrypto`'s Blowfish and DES. **It is off by default**, at a
+  path OpenSSL does not read, and `OPENSSL_CONF` turns it on: the server also
+  accepts SEED for TLS with it. `TestTools` holds both
 - **`launcher`** builds `divbast-postgres`, static, from `cmd/`, `internal/` and
   divbast/ci's `supervise`, with `PG_MAJOR` built in
 

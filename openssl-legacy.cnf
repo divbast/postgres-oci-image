@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+# OpenSSL settings that turn its legacy provider on, for an operator who sets
+# OPENSSL_CONF to this file. OpenSSL does not read it by itself. The provider
+# holds the old ciphers pgcrypto offers by name, such as Blowfish (bf) and
+# DES. It holds SEED too, which the server then accepts for TLS. The default
+# provider has to be named as well: OpenSSL activates it by itself only where
+# no other one is.
+
+openssl_conf = settings
+
+[settings]
+providers = providers
+
+[providers]
+default = active
+legacy = active
+
+[active]
+activate = 1

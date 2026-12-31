@@ -4,6 +4,7 @@
 package acceptance
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -26,10 +27,11 @@ func tool(t *testing.T, c *harness.Container, stdin io.Reader, argv ...string) {
 
 // TestTools runs PostgreSQL's programs in the container as an operator does,
 // with exec and no shell, and uses two contrib extensions in the database
-// one of them made: pg_trgm, and pgcrypto with Blowfish, which OpenSSL has
-// in its legacy provider alone, a file of its own that no other file names.
-// Another container then takes the volume, as after an update of the image,
-// and the rows are there. pg_dump and pg_restore are TestUpgrade's.
+// one of them made: pg_trgm and pgcrypto. Blowfish, which OpenSSL has in its
+// legacy provider alone, does not work, since that also lets outdated ciphers
+// into TLS. Another container then takes the volume, as after an update of the
+// image, with the settings that turn the provider on: Blowfish works, and the
+// row is there. pg_dump and pg_restore are TestUpgrade's.
 func TestTools(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
@@ -41,13 +43,17 @@ func TestTools(t *testing.T) {
 	app.Database = "app"
 	app.query(t, c, "CREATE EXTENSION pg_trgm")
 	app.query(t, c, "CREATE EXTENSION pgcrypto")
-	app.query(t, c, "CREATE TABLE kept AS SELECT encrypt('a row', 'key', 'bf') AS packed")
+	app.query(t, c, "CREATE TABLE kept AS SELECT encrypt('a row', 'key', 'aes') AS packed")
+	_, err := app.ask(t.Context(), c, "SELECT encrypt('a row', 'key', 'bf')")
+	harness.Contains(t, "Blowfish is off", "Cipher cannot be initialized", fmt.Sprint(err))
 	checks := harness.NewChecks(t)
 	harness.Equal(checks, "pg_trgm compares two words", "t", app.query(t, c, "SELECT similarity('postgres', 'postgers') > 0.3"))
 	signal(t, e, c, "TERM")
 	harness.Equal(checks, "a stop exits 0", 0, exitCode(t, c))
 
-	c = startHealthy(t, e, onVolume(image, volume, volumeRoot))
-	harness.Equal(checks, "the next container has the row, and pgcrypto reads it", "a row",
-		app.query(t, c, "SELECT convert_from(decrypt(packed, 'key', 'bf'), 'UTF8') FROM kept"))
+	spec := onVolume(image, volume, volumeRoot)
+	spec.Env["OPENSSL_CONF"] = "/usr/share/divbast-postgres/openssl-legacy.cnf"
+	c = startHealthy(t, e, spec)
+	harness.Equal(checks, "the next container has the row, and Blowfish where the settings are named", "a row",
+		app.query(t, c, "SELECT convert_from(decrypt(encrypt(decrypt(packed, 'key', 'aes'), 'key', 'bf'), 'key', 'bf'), 'UTF8') FROM kept"))
 }
