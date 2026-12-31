@@ -1,57 +1,62 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>divbast/renovate-config", "github>divbast/renovate-config:app"],
-  "description": "ignorePaths replaces the presets' list, since Renovate does not merge the option, so it is that list with test/go.mod and layers/python/test/go.mod added. Each replaces github.com/divbast/ci with the checkout just setup makes, .ci at the root. Renovate's clone has no .ci, so Go cannot load either module there and Renovate leaves them alone. The rule below for divbast/ci keeps both tidy instead. README.md's step 0 drops layers/python/test/go.mod with layers/.",
-  "ignorePaths": ["**/node_modules/**", "**/bower_components/**", "**/vendor/**", "**/examples/**", "**/__tests__/**", "**/__fixtures__/**", "**/.mise/locks/**", "**/.config/mise/locks/**", "test/go.mod", "layers/python/test/go.mod"],
+  "description": "ignorePaths replaces the presets' list, since Renovate does not merge the option, so it is that list with test/go.mod added. test/go.mod replaces github.com/divbast/ci with ../.ci, the checkout just setup makes. Renovate's clone has no .ci, so Go cannot load the module there and Renovate leaves it alone. The rule below for divbast/ci keeps it tidy instead.",
+  "ignorePaths": ["**/node_modules/**", "**/bower_components/**", "**/vendor/**", "**/examples/**", "**/__tests__/**", "**/__fixtures__/**", "**/.mise/locks/**", "**/.config/mise/locks/**", "test/go.mod"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "PostgreSQL's major version: ARG PG_MAJOR, and the README's image tags, data folders, volume and package names, from PostgreSQL's own release tags. A release is tagged REL_19_0, and a beta or release candidate REL_19_BETA1 or REL_19_RC1, so extractVersion takes the major of a finished release and no other. The README's other numbers, such as the releases its upgrade steps were run from, are facts that stay, so a new place that has to follow the major needs one of the forms the pattern reads, which asks for two digits so that a container Compose names postgres-1 is not taken for a major. A new minor of the same major changes nothing here: it comes with DHI's packages in apt.toml.",
+      "managerFilePatterns": ["/^Containerfile$/", "/^README\\.md$/"],
+      "matchStrings": ["(?:ARG PG_MAJOR=|postgresql\\.org\\) |divbast/postgres:|postgres(?:ql)?(?:-client)?[-/]|/v/)(?<currentValue>\\d{2,})"],
+      "depNameTemplate": "postgres",
+      "packageNameTemplate": "postgres/postgres",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^REL_(?<version>\\d+)_\\d+$"
+    },
+    {
+      "customType": "regex",
+      "description": "The same major in apt.toml, where it is part of the two packages' names. The new names are written with no version, since the old major's is not theirs, and divbast/ci's divbast-apt-lock fills in the newest one DHI has. The pattern matches an empty version too, or Renovate could not confirm its own edit. divbast/renovate-config's manager moves the version within a major.",
+      "managerFilePatterns": ["/^apt\\.toml$/"],
+      "matchStrings": ["\"(?<depName>postgresql(?:-client)?)-(?<currentValue>\\d+)=[^\"]*\""],
+      "packageNameTemplate": "postgres/postgres",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^REL_(?<version>\\d+)_\\d+$",
+      "autoReplaceStringTemplate": "\"{{{depName}}}-{{{newValue}}}=\""
+    }
+  ],
   "packageRules": [
     {
-      "description": "The Python layer keeps its apt.toml in layers/python, where the org preset's rule for a root apt.toml does not reach. Whatever moves there, a root, the -dev image or the index date, changes the inputs layers/python/apt.lock.json was resolved from, so the same pull request runs go run ./cmd/divbast-ci-checkout, which puts divbast/ci at its pinned commit into .ci, then divbast-apt-lock from there, pointed at the layer, both of which ci's Renovate allows. The preset's DHI images and packages group already puts the layer's roots, its index date, the apt.toml image and the Containerfile FROM it must equal in one branch, which runs every task its updates name. README.md's step 0 deletes this rule with layers/: at an app's root, the preset's rule runs the same commands with -C ..",
-      "matchManagers": ["custom.regex"],
-      "matchFileNames": ["layers/python/apt.toml"],
+      "description": "A new PostgreSQL major moves the Containerfile, apt.toml and the README in one pull request, and waits for approval on the Dependency Dashboard: an operator has to move each database to it by hand. Until DHI has its packages the lock cannot be written, and the pull request fails. Once approved it merges when its checks pass, so CLAUDE.md says what to try first. This rule sets no command: it relies on divbast/renovate-config's rule for apt.toml, whose task runs once for the whole branch and commits both apt.toml, where divbast-apt-lock fills in the two versions, and apt.lock.json.",
+      "matchPackageNames": ["postgres/postgres"],
+      "groupName": "PostgreSQL",
       "commitMessagePrefix": "build:",
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "Subject prefix for the crates of divbast-initdb.so, which are inputs of the image's build, as divbast/renovate-config gives the images. It has none for Cargo.",
+      "matchManagers": ["cargo"],
+      "commitMessagePrefix": "build:"
+    },
+    {
+      "description": "dhi.io/static, the runtime, names its tags by date, as 20250419-glibc-debian13, and docker versioning reads the date as the major version, so a newer dated tag is a major increment in the thousands. Renovate's default maxMajorIncrement of 500 would skip it without a word, and the runtime's glibc, CA certificates and time zones would stay on the old tag once Docker stops rebuilding it. 0 lifts the limit for this image alone, so a new dated tag on the same line, -glibc-debian13, arrives as a pull request like any other update.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["dhi.io/static"],
+      "maxMajorIncrement": 0
+    },
+    {
+      "description": "Both Go modules build on divbast/ci from .ci: the root module on its package supervise, and the test module on its harness. So a new release of ci can need a newer Go or modules of its own in each. The pull request that moves ci's pins runs go run ./cmd/divbast-ci-checkout, which puts divbast/ci at its new commit into .ci, then go mod tidy in each module, all of which ci's Renovate allows, and commits what they write.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["divbast/ci"],
       "postUpgradeTasks": {
-        "commands": ["go run ./cmd/divbast-ci-checkout", "go -C .ci run ./cmd/divbast-apt-lock -C ../layers/python"],
-        "fileFilters": ["layers/python/apt.lock.json"],
+        "commands": ["go run ./cmd/divbast-ci-checkout", "go mod tidy", "go -C test mod tidy"],
+        "fileFilters": ["go.mod", "go.sum", "test/go.mod", "test/go.sum"],
         "executionMode": "branch",
         "installTools": { "golang": {} }
       }
     },
     {
-      "description": "The Python layer's build group is generated too: divbast/ci's divbast-pins reads each source release uv.lock takes, and writes into pyproject.toml the build backend ranges their [build-system] asks for. So every pep621 update of the layer's pyproject.toml and its lock file maintenance, either of which can move a source release to one asking for other backends, runs go run ./cmd/divbast-ci-checkout, which puts divbast/ci at its pinned commit into .ci, then go -C .ci run ./cmd/divbast-pins -C ../layers/python, both of which ci's Renovate allows, and the bounds and the lock follow in the same pull request. It runs uv lock, so python and uv are installed for it, python first: Containerbase installs uv as a tool of a Python it needs already. The app preset's rule for the same file sets its range strategy; this one adds the task. README.md's step 0 deletes it with layers/: at an app's root, its own pep621 rule carries the task, with -C .. in place of -C ../layers/python.",
-      "matchManagers": ["pep621"],
-      "matchFileNames": ["layers/python/pyproject.toml"],
-      "postUpgradeTasks": {
-        "commands": ["go run ./cmd/divbast-ci-checkout", "go -C .ci run ./cmd/divbast-pins -C ../layers/python"],
-        "fileFilters": ["layers/python/pyproject.toml", "layers/python/uv.lock"],
-        "executionMode": "branch",
-        "installTools": { "golang": {}, "python": {}, "uv": {} }
-      }
-    },
-    {
-      "description": "A new DHI Python in the Python layer moves its uv project with it: pyproject.toml's requires-python, uv.lock and ty.toml's python-version name the image's Python, so a new minor leaves them stale until go run ./cmd/divbast-ci-checkout and go -C .ci run ./cmd/divbast-pins -C ../layers/python run, both of which ci's Renovate allows. ruff.toml's target-version names the image's Python as well, so it is in the fileFilters too: any change the task makes to it is committed with the rest. It runs uv lock, so python and uv are installed for it, python first: Containerbase installs uv as a tool of a Python it needs already. Only the Containerfile's images match: the layer's apt.toml names the -dev image too, and a later rule's postUpgradeTasks replace an earlier rule's whole, so this rule leaves the apt.toml update to the first rule here, whose task the branch runs as well. It comes after the app preset's rules, so for the same update its task replaces any task a preset rule gives it. README.md's step 0 deletes it with layers/: at an app's root, its own rule carries the task, with -C ..",
-      "matchDatasources": ["docker"],
-      "matchPackageNames": ["dhi.io/python"],
-      "matchFileNames": ["layers/python/Containerfile"],
-      "postUpgradeTasks": {
-        "commands": ["go run ./cmd/divbast-ci-checkout", "go -C .ci run ./cmd/divbast-pins -C ../layers/python"],
-        "fileFilters": ["layers/python/pyproject.toml", "layers/python/uv.lock", "layers/python/ty.toml", "layers/python/ruff.toml"],
-        "executionMode": "branch",
-        "installTools": { "golang": {}, "python": {}, "uv": {} }
-      }
-    },
-    {
-      "description": "divbast-pins comes from divbast/ci at the commit the workflows pin, so a new release of ci can change what it writes. The pull request that moves ci's pins runs it too, so the Python layer's generated files follow ci in the same pull request rather than failing app-lint's divbast-pins -check after it. Its fileFilters are those of the two rules above that run it, and the go.mod and go.sum of the three Go modules. The test module, and the Python layer's import test's, build on ci's harness from .ci, and the root module imports ci's package supervise from there, for a Node app's PID 1, so a new release of ci can need a newer Go or modules of its own in each: go mod tidy, right after the checkout for the root module and last for the other two, writes them to each one's go.mod and go.sum, which ci's Renovate allows too. README.md's step 0 keeps this rule in every app, for the test module, and says what an app drops from it: what is the Python layer's, and, in any app but a Node one, what is the root module's.",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": ["divbast/ci"],
-      "postUpgradeTasks": {
-        "commands": ["go run ./cmd/divbast-ci-checkout", "go mod tidy", "go -C .ci run ./cmd/divbast-pins -C ../layers/python", "go -C layers/python/test mod tidy", "go -C test mod tidy"],
-        "fileFilters": ["go.mod", "go.sum", "layers/python/pyproject.toml", "layers/python/uv.lock", "layers/python/ty.toml", "layers/python/ruff.toml", "layers/python/test/go.mod", "layers/python/test/go.sum", "test/go.mod", "test/go.sum"],
-        "executionMode": "branch",
-        "installTools": { "golang": {}, "python": {}, "uv": {} }
-      }
-    },
-    {
-      "description": "The root module imports divbast/ci's package supervise from .ci, for a Node app's PID 1, and Renovate's clone has no .ci. So after an update to the root go.mod, today a new Go minor on its go line, go run ./cmd/divbast-ci-checkout puts divbast/ci at its pinned commit into .ci, then go mod tidy leaves go.mod and go.sum as just go-lint wants them. ci's Renovate allows both, and the pull request commits what they write. The test module does not import the root module, so nothing here moves it. A major is left out: the code still imports the old major's path, so go mod tidy would undo the update, and a person makes it. There is no go.sum, so Renovate runs no go get or go mod tidy of its own, which would fail without .ci; if a module ever adds one, a rule must set skipArtifactsUpdate, as divbast/ci's README says. README.md's step 0 keeps this rule in a Node app alone.",
+      "description": "The root module imports divbast/ci's package supervise from .ci, which Renovate's clone lacks. So after an update to the root go.mod, today a new Go minor on its go line, go run ./cmd/divbast-ci-checkout puts divbast/ci at its pinned commit into .ci, then go mod tidy leaves go.mod and go.sum as just go-lint wants them. ci's Renovate allows both, and the pull request commits what they write. The test module does not import the root module, so nothing here moves it. A major is left out: the code still imports the old major's path, so go mod tidy would undo the update, and a person makes it. There is no go.sum, so Renovate runs no go get or go mod tidy of its own, which would fail without .ci; if a module ever adds one, a rule must set skipArtifactsUpdate, as divbast/ci's README says.",
       "matchManagers": ["gomod"],
       "matchFileNames": ["go.mod"],
       "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],

@@ -1,84 +1,20 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 <!-- SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee> -->
 
-# oci-image-template
+# postgres-oci-image
 
-A minimal working divbast app: one page, served by a stdlib Go server, in
-an image that runs at zero Linux capabilities, with no new privileges, on a
-read-only root filesystem as a non-root user. It goes through divbast/ci's shared pipeline exactly as
-a real app does: lint, a build for amd64 and arm64, the confinement
-contract and its own acceptance suite under Docker and rootless Podman, a
-vulnerability scan, and a daily rehearsed publish.
+[PostgreSQL](https://www.postgresql.org) 19 for general use, in an image
+that runs at zero Linux capabilities, with no new privileges, on a read-only
+root filesystem as a non-root user, with no shell in it. It takes the
+official image's `POSTGRES_` variables and init files.
+[What differs from the official image](#what-differs-from-the-official-image)
+lists what it does not do.
 
-Every new divbast image repository starts as a copy of this one, whatever
-its app is written in. A Go app keeps the Go core. A PHP app served by
-FrankenPHP moves the PHP layer, `layers/php`, into place: the same page as
-a FrankenPHP app, linted here but not built. A .NET app moves the .NET
-layer, `layers/dotnet`, into place: the same page again, from ASP.NET Core,
-also linted here but not built. A Python app moves the Python layer,
-`layers/python`, into place: the same page from Python's standard
-library, linted here and not built either. A Node app moves the Node
-layer, `layers/node`, into place: the same page from Node's standard
-library, run by a Go PID 1, and likewise linted but not built.
-[Making a new app](#making-a-new-app) lists what to change, in order.
-
-Its publish job rehearses: it runs every step of a real publish against a
-registry it starts inside the job, so nothing reaches ghcr.io and there is
-no image to pull. [Publishing](#publishing) says how.
-
-## Base
-
-The image is one static Go binary, `/usr/local/bin/template`, on
-[distroless](https://github.com/GoogleContainerTools/distroless)'s
-`static-debian13`, which holds nothing else but CA certificates, time zones
-and the `nonroot` user. The binary is built in a `golang` stage, at the
-newest stable Go, with the standard library alone. Both images are pinned by
-digest, and CI builds nothing until it has checked that the distroless
-project signed the runtime's digest.
-
-The PHP layer runs [FrankenPHP](https://github.com/php/frankenphp) instead:
-PHP 8.5 and Caddy in one binary, built by
-[divbast/frankenphp](https://github.com/divbast/frankenphp) and copied in
-by digest, on `cc-debian13`, as divbast's PHP apps do.
-
-The .NET layer runs a framework-dependent ASP.NET Core app on
-[Docker Hardened Images](https://docs.docker.com/dhi/)' ASP.NET Core
-runtime, which holds the .NET runtime, ICU and OpenSSL, and no shell or
-package manager. The app is built in their .NET SDK image, and its health
-probe, a static Go binary on the standard library, in their Go image. All
-three are pinned by digest, and CI checks Docker's signature on each before
-the lint runs any of them.
-
-The Python layer runs a Python app on Docker Hardened Images' Python
-runtime, which holds Python and no shell or package manager, from a venv
-built in their Python `-dev` image. The venv's packages are a uv project:
-divbast/ci's `divbast-pins` writes `pyproject.toml` from upstream's own
-requirements files and the app's extra ones, which
-`python/sources.toml` names, and uv resolves it into `uv.lock`, taking
-the newest release that fits. Its build backends are what each source
-release `uv.lock` takes asks for in its `[build-system]`, read from the
-release itself, so they move with the lock. The build fetches every file `uv.lock`
-names by its sha256; then, with no network, the pure packages install
-from their wheels and the ones with C or Rust code build from source,
-and a test imports every module the venv installs. The demo needs
-none. Its health
-probe is a static Go binary on the standard library, built in their Go
-image. All three are pinned by digest, and CI checks Docker's signature
-on each before the lint reads any of them.
-
-The Node layer runs a Node app on Docker Hardened Images' Node
-runtime, which holds Node and no shell or package manager, with its
-dependencies installed in their Node `-dev` image by the pnpm its
-`package.json` names, pinned by version and by the registry's sha512:
-fetched by the lockfile's hashes, then installed with no network and no
-install script run. Native modules, which the demo has none of, are
-built there from source against the image's own Node headers, by blocks
-the Containerfile keeps commented until an app enables them. PID 1 is a
-static Go binary, `divbast-template`, on the standard library and
-divbast/ci's package `supervise`, built in their Go image: it checks the
-`/config` volume, runs Node, passes a stop on to it, and is the health
-probe. All three images are pinned by digest, and CI checks Docker's
-signature on each before the lint reads any of them.
+| Tag | Follows |
+|---|---|
+| `ghcr.io/divbast/postgres:19` | the newest image of this major version. **Use this one** |
+| `ghcr.io/divbast/postgres:19.0` | the newest image of this minor version |
+| `ghcr.io/divbast/postgres:latest` | the newest image of all. One day that is the next major version, which does not start on your database until you [copy it](#upgrading) |
 
 ## Container Features
 
@@ -87,767 +23,723 @@ signature on each before the lint reads any of them.
 | Capabilities | none (`--cap-drop ALL`) |
 | Privileges | no new ones (`--security-opt no-new-privileges`), under the engine's seccomp filter |
 | Root filesystem | read-only |
-| User | uid/gid 65532 (`nonroot`) |
-| Port | 8080 (the page), 8081 (health, do not publish), and nothing else listens |
-| tmpfs required | `/tmp`, 16 MiB, which nothing can run from (`--tmpfs /tmp:size=16m,noexec,nosuid,nodev`) |
-| Volume | none |
-| Processes | one: the app, `template serve`, as PID 1 |
+| User | uid/gid 65532 (`nonroot`), and no other |
+| Port | 5432 |
+| tmpfs required | `/tmp`, which nothing can run from (`--tmpfs /tmp:size=16m,noexec,nosuid,nodev`). It holds the Unix socket, where `PGHOST` points PostgreSQL's own programs |
+| Volume | `/var/lib/postgresql`, required, with the database in `/var/lib/postgresql/19/docker` |
+| Processes | PID 1, `divbast-postgres`, and PostgreSQL's server under it |
+| Locales | `C.UTF-8`, `en_US.UTF-8`, and ICU's |
 | Shell in image | none |
 | Package manager | none |
 | Outbound network | none |
-| Healthy | the shipped probe: `/healthz` 200 **and** `GET /` from loopback exactly `Hello from oci-image-template` |
-
-The app writes nothing, so `/tmp` stays empty: the contract grants one
-tmpfs, and 16 MiB is what the acceptance suite gives every container it
-runs.
-
-Nothing in the image opens a connection out.
+| Healthy | the server takes connections |
 
 ## Running
 
-There is no published image, so build one first, with Podman to match the
-command below: `just setup`, then `ENGINE=podman just build`, which tags it
-`localhost/oci-image-template:dev`.
+### Docker
+
+Make a password, in a file that the image's user can read:
 
 ```bash
-podman run -d --name oci-image-template \
+mkdir secrets
+openssl rand -hex 24 > secrets/postgres_password
+sudo chown 65532:65532 secrets/postgres_password
+sudo chmod 0400 secrets/postgres_password
+```
+
+Start the container. The first time, it makes the database:
+
+```bash
+docker run -d --name postgres \
+  --cap-drop ALL --read-only \
+  --security-opt no-new-privileges \
+  --user 65532:65532 \
+  --tmpfs /tmp:size=16m,noexec,nosuid,nodev \
+  --shm-size 256m --stop-timeout 120 \
+  -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
+  -v "$PWD/secrets:/run/secrets:ro" \
+  -v postgres-data:/var/lib/postgresql \
+  -p 127.0.0.1:5432:5432 \
+  ghcr.io/divbast/postgres:19
+```
+
+Open `psql` in it, which asks for the password:
+
+```bash
+docker exec -it postgres psql --username=postgres
+```
+
+- **The volume is required**, and the container does not start without it. A
+  new named volume, as above, works as it is. A new folder of the host's must
+  belong to uid 65532: `sudo chown 65532:65532 <folder>`. **Never do that to
+  a database of the official image**: [copy it](#upgrading) instead.
+- **The port is published on the host's loopback alone** here. Before you
+  publish it further, turn on [TLS](#encrypted-connections).
+- **`--shm-size` and `--stop-timeout`** are explained under
+  [Shared memory](#shared-memory) and [Stopping](#stopping).
+
+### Compose, with a role for your application
+
+`postgres` is a superuser: it can read every database and every file the
+server can, and run any code as the server, also with no shell. Give each application a role and a database of its own, which an
+init file can make. Put this in `init/10-app.sql`:
+
+```sql
+DO $$ BEGIN EXECUTE format('CREATE ROLE app LOGIN PASSWORD %L', rtrim(pg_read_file('/run/secrets/app_password'), E'\r\n')); END $$;
+CREATE DATABASE app OWNER app;
+```
+
+Make `secrets/app_password` as you made `secrets/postgres_password` above, and
+this `compose.yaml`:
+
+```yaml
+services:
+  postgres:
+    image: ghcr.io/divbast/postgres:19
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    shm_size: 256m
+    stop_grace_period: 2m
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+      - app_password
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./init:/docker-entrypoint-initdb.d:ro
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  app_password:
+    file: ./secrets/app_password
+volumes:
+  postgres-data:
+```
+
+An application in the same file connects to the host `postgres`, port 5432,
+as `app`.
+
+### Podman
+
+Podman keeps the password as a secret of its own, so you need no file. These
+lines work with rootless Podman:
+
+```bash
+openssl rand -hex 24 | podman secret create postgres_password -
+podman run -d --name postgres \
   --cap-drop ALL --read-only --read-only-tmpfs=false \
   --security-opt no-new-privileges \
   --user 65532:65532 \
   --tmpfs /tmp:size=16m,noexec,nosuid,nodev \
-  -p 8080:8080 \
-  localhost/oci-image-template:dev
+  --shm-size 256m --stop-timeout 120 \
+  --secret postgres_password \
+  -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
+  -v postgres-data:/var/lib/postgresql \
+  -p 127.0.0.1:5432:5432 \
+  --health-cmd '["/usr/local/bin/divbast-postgres","health"]' \
+  --health-start-period 60s \
+  ghcr.io/divbast/postgres:19
 ```
 
-`--read-only-tmpfs=false` is Podman's alone: without it, Podman mounts
-writable tmpfs of its own at `/run`, `/var/tmp` and elsewhere beside the
-read-only root. Docker takes the same command without it.
-
-What is served on 8080 is an allowlist: `/`, the page,
-`Hello from oci-image-template`. Everything else is a 404 with an empty
-body. The acceptance suite checks the page, `/index.php`, `/healthz` and a
-path nothing names.
-
-Each request is logged to stdout as JSON. A stop ends the server at once:
-it takes SIGTERM, finishes what it is answering within 5 seconds, and exits
-0.
-
-## Health
-
-A server that answers can still be broken, so the image ships its own probe
-and declares a `HEALTHCHECK`. Docker runs it with no configuration.
-
-Podman does not. Podman's `libimage` reads a healthcheck only out of a
-Docker-media-type manifest, and divbast images are published as an OCI
-index, so Podman's inspection path never looks at the config's healthcheck
-field — [podman/podman#25454](https://github.com/containers/podman/issues/25454)
-and [#18904](https://github.com/containers/podman/issues/18904) track it. A
-Podman user passes it explicitly:
+Show the password, then open `psql`, which asks for it:
 
 ```bash
-podman run -d --health-cmd '["/usr/local/bin/template","health"]' localhost/oci-image-template:dev
+podman secret inspect --showsecret --format '{{.SecretData}}' postgres_password
+podman exec -it postgres psql --username=postgres
 ```
 
-Under a Quadlet, the equivalent is:
+`--read-only-tmpfs=false`, `--health-cmd` and `--health-start-period` are
+Podman's alone. Without the first, Podman adds writable folders beside the
+read-only root. Without the other two, it runs no health check, since it does
+not read the image's.
 
+As a Quadlet, in `~/.config/containers/systemd/postgres.container`:
+
+```ini
+[Container]
+ContainerName=postgres
+Image=ghcr.io/divbast/postgres:19
+User=65532
+Group=65532
+DropCapability=ALL
+NoNewPrivileges=true
+ReadOnly=true
+ReadOnlyTmpfs=false
+Tmpfs=/tmp:size=16m,noexec,nosuid,nodev
+ShmSize=256m
+StopTimeout=120
+Secret=postgres_password
+Environment=POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password
+Volume=postgres-data:/var/lib/postgresql
+PublishPort=127.0.0.1:5432:5432
+HealthCmd=["/usr/local/bin/divbast-postgres","health"]
+HealthStartPeriod=60s
+
+[Service]
+TimeoutStopSec=150
+
+[Install]
+WantedBy=default.target
 ```
-HealthCmd=["/usr/local/bin/template","health"]
-```
 
-The array above has no leading `"CMD"` on purpose: Podman before 5.8.0
-re-splits an array that starts with `"CMD"` into one useless token, so
-omitting it is what makes the check work across versions.
+### Why the password is in a file
 
-| | |
+`POSTGRES_PASSWORD` works too, but a password in a variable stays readable
+for as long as the container exists: `docker inspect` shows it, and a
+superuser of the database can read it from PID 1's environment. A superuser
+can read the files too. Later starts do not read them, so with the
+`docker run` line above you can delete them once the first start is done.
+Compose and Podman need them for each new container.
+
+## The first start
+
+On a volume with no database the container makes one, from these settings.
+Later starts read `PGDATA`, and the two names, which the health check uses.
+
+| Variable | Meaning |
 |---|---|
-| `/usr/local/bin/template health` | The in-container probe `HEALTHCHECK` runs. Asserts `/healthz` is 200 **and** `GET /` on 8080 answers exactly the page. Prints nothing when healthy; otherwise one line, `<check>: <reason>`, for each half that failed, and exits 1 |
-| `http://127.0.0.1:8081/healthz` | 200 `ok` while the server runs |
+| `POSTGRES_PASSWORD_FILE` or `POSTGRES_PASSWORD` | The first role's password. Required. It cannot hold a line break |
+| `POSTGRES_USER`, `POSTGRES_USER_FILE` | The first role, a superuser. `postgres` if not set |
+| `POSTGRES_DB`, `POSTGRES_DB_FILE` | The first database. The role's name if not set |
+| `POSTGRES_INITDB_ARGS`, `POSTGRES_INITDB_ARGS_FILE` | More arguments for `initdb`. Single and double quotes keep spaces in a word, and nothing is expanded |
+| `POSTGRES_INITDB_WALDIR` | A folder for the write-ahead log, on a volume, such as `/var/lib/postgresql-wal` with one of its own. Without a volume there the container does not start |
+| `POSTGRES_HOST_AUTH_METHOD` | Only `scram-sha-256`, which is also the default. For any other, mount a `pg_hba.conf` of your own, as under [Encrypted connections](#encrypted-connections) |
+| `PGDATA` | The database's folder, inside the volume |
 
-`/healthz` never goes through 8080's routes, so only the page's exact
-answer shows the app port serves the app. The probe asks both. Port 8081
-serves nothing else and is meant to stay unpublished.
+A `_FILE` variable names a file that holds the value, and line breaks at the
+file's end are left out. A variable and its `_FILE` form cannot both be set.
 
-There is no shell in this image, so a health command given as a plain
-string, which Docker and Podman both run through `/bin/sh -c`, can never
-pass.
+- **Every connection needs the password**, over the network and over the
+  Unix socket alike. `--auth-local=trust` in `POSTGRES_INITDB_ARGS` opens
+  the socket.
+- **The default locale is PostgreSQL's own `C.UTF-8`**, so the order of text
+  never changes with an update of the image. Any option about locales in
+  `POSTGRES_INITDB_ARGS` replaces it, such as `--locale=en_US.UTF-8`, or
+  `--locale-provider=icu --icu-locale=en-US`.
+- **A setting with a space, a comma or a quote in its value** cannot be given
+  in `POSTGRES_INITDB_ARGS`, and the start fails if it is. Give it on the
+  container's command line, or set it afterwards, as under
+  [Settings](#settings).
+- **Init files**: each `.sql` and `.sql.gz` file in
+  `/docker-entrypoint-initdb.d` is applied to the first database, in the
+  order of the names, as the first role. The order is by byte, so capital
+  letters come before small ones: start each name with a number. The first
+  error in the SQL ends the start. `.sh`, `.sql.xz` and `.sql.zst` files
+  are refused, and any other is ignored. The log has the message of a
+  statement that failed and never its text, since that can hold a password.
+- **`\connect` to another role fails** in an init file, since the socket asks
+  for that role's password. Use `SET ROLE`.
+- **A first start that is stopped or fails** can leave a database that is
+  not whole, and the container then
+  [refuses to start](#a-first-start-that-did-not-finish). Most mistakes in
+  the settings, the init files' names and the command are found before
+  anything is made.
+
+**Shell commands in an init file do not work**, since there is no shell. `\!`
+and a command in backticks do nothing, **and the start does not stop**: a role
+whose password comes from `` \set pw `cat /run/secrets/app_password` `` is made
+with no password. `\o |…` and `\copy … program` end the start. To read a
+password from a file, use the `DO` line of
+[`init/10-app.sql`](#compose-with-a-role-for-your-application).
+
+### A first start that did not finish
+
+The container refuses the database such a start has left, and names its
+folder. It refuses a good one too, if you emptied the folder by hand and
+restored a backup there before the next start, or if a container with another
+volume made a database there since: it cannot tell them apart. **So do not
+empty the folder if you have restored or made a database in it.**
+
+The image has no shell, so both ways run a container of the `busybox` image.
+Stop the database's container first. These lines are for the default `PGDATA`;
+put your volume's name in.
+
+- **You have restored or made a database there:** move it to a new folder, and set
+  `PGDATA` to that, here `/var/lib/postgresql/19/restored`:
+
+      docker run --rm --user 65532:65532 --volume <volume>:/v docker.io/library/busybox sh -c 'umask 077 && mkdir /v/19/restored && mv /v/19/docker/* /v/19/restored && rmdir /v/19/docker'
+
+- **You have not:** delete the folder and the mark in the volume's root. If the
+  line in the log names a second folder, for the write-ahead log, empty that
+  too. Then start the container, or restore your backup first:
+
+      docker run --rm --user 65532:65532 --volume <volume>:/v docker.io/library/busybox rm -rf /v/19/docker /v/.divbast-first-start
+
+## What differs from the official image
+
+- **No shell**, so `.sh` init files are refused, and what PostgreSQL runs
+  through a shell does not work:
+
+  | Does not work | Use instead |
+  |---|---|
+  | `pg_dumpall` | `pg_dump` for each database, and the queries in [Upgrading](#upgrading) for the roles |
+  | `pg_upgrade` | the steps in [Upgrading](#upgrading) |
+  | `pg_verifybackup` | `pg_verifybackup --no-parse-wal`, which checks all but the write-ahead log |
+  | `pg_ctl start`; `pg_ctl restart` stops the container | `docker restart postgres` |
+  | `pg_createsubscriber`, and `pg_rewind` on a server that was killed | a new copy, with `pg_basebackup` |
+  | `\!`, `\e`, a command in backticks and `\o \|…` in `psql` | `psql` on another machine |
+  | `COPY … PROGRAM`, and `\copy … program` | `COPY` from a file, or from `STDIN` |
+  | `archive_command` | `archive_library`, below |
+  | `restore_command` | nothing: the image cannot restore from an archive of the write-ahead log |
+  | `ssl_passphrase_command` | a key with no passphrase |
+
+- **Never set `archive_command`.** Each try fails, and the server keeps every
+  file of its write-ahead log until the disk is full. PostgreSQL's own module
+  needs no shell. Make a folder for the archive, best on another disk, give it
+  to uid 65532, and mount it at `/archive`:
+  `-c archive_mode=on -c archive_library=basic_archive -c basic_archive.archive_directory=/archive`.
+  **Never name the write-ahead log's own folder there**, such as
+  `/var/lib/postgresql-wal`: the server then deletes what it says it has
+  archived.
+- **Every connection needs a password**, over the Unix socket too. The
+  official image lets the socket in without one.
+- **The default locale is `C.UTF-8`**, not `en_US.UTF-8`.
+- **The user is uid 65532**, and the image runs as no other. The official
+  image's is 999, or 70 on Alpine.
+- **A volume of the official image does not work here, not even one of the same
+  major version.** To move from it, always use the steps under
+  [Upgrading](#upgrading), and never `chown` its volume. The two images can sort
+  text differently, since their C libraries differ, and an index is stored
+  sorted. After a `chown` the server starts and looks healthy, but its queries
+  can miss rows, and a unique index can let the same value in twice.
+- **No just-in-time compiler (JIT)**, and no LLVM with it. PostgreSQL has it
+  turned off by default since version 19, and runs every query without it.
+- **The contrib extensions are in the image, and 46 of the 47 work.**
+  `pg_stash_advice` cannot be created: it needs a file, `pg_plan_advice.so`,
+  that Docker Hardened Images' package lacks.
+- **`pgcrypto`'s old ciphers are off**, as in the official image: `encrypt()`
+  with Blowfish (`bf`) or DES fails. Use `aes`. Password hashes are not
+  affected: `crypt()` with `gen_salt('bf')` works. If you have data in an old
+  cipher, add `-e OPENSSL_CONF=/usr/share/divbast-postgres/openssl-legacy.cnf`
+  to the `docker run` line. The server then accepts outdated ciphers for its TLS
+  connections too, so it is better to encrypt the data again with `aes`, and
+  then to take the variable out. While you need it,
+  `-c ssl_ciphers='HIGH:!aNULL'` keeps them out of TLS.
+- **`docker run <image> version` does not print the version**: words after
+  the image's name are the server's own arguments. Use
+  `docker exec postgres divbast-postgres version`, or, with no container,
+  `docker run --rm --entrypoint divbast-postgres ghcr.io/divbast/postgres:19 version`.
+
+## Operating
+
+### Settings
+
+Give the server its settings after the image's name, or as Compose's
+`command`, with or without the word `postgres` in front:
+
+```bash
+docker run … ghcr.io/divbast/postgres:19 -c max_connections=42
+```
+
+They cannot name another data directory, and neither can a settings file: set
+`PGDATA`, to a folder inside the volume. Leave the port at 5432, where the
+health check looks: for another one, change the `-p` line.
+
+To change a setting for good without a new container, use SQL, then have the
+server read its files again:
+
+```bash
+docker exec -it postgres psql --username=postgres --command="ALTER SYSTEM SET work_mem = '8MB'"
+docker kill --signal HUP postgres
+```
+
+A few settings, such as `max_connections`, need a restart instead.
+
+### Shared memory
+
+The processes that work on one query share memory in `/dev/shm`, and Docker
+gives a container 64 MiB of it. **Raise `--shm-size` (`shm_size` in Compose)
+together with `work_mem`**, or large queries fail with `could not resize
+shared memory segment … No space left on device`.
+
+One join of two tables of five million rows failed from `work_mem=8MB` with
+64m, and from 32MB with 256m. Several such queries at once need more. Some
+engines, such as OrbStack, give far more than 64 MiB on their own, so test with
+`--shm-size` set.
+
+### Stopping
+
+A stop ends every client's session, writes what is still in memory to the
+disk, and exits 0. Docker kills a container that is not done in 10 seconds, so
+the examples allow two minutes: allow more for a slow disk or a large
+`shared_buffers`. A server that was killed loses no committed row, but has to
+recover at its next start.
+
+### Health and starting
+
+The image's health check, `divbast-postgres health`, passes once the server
+takes connections. It fails until the first start is done, so nothing that
+waits for it connects too early.
+
+A failed check counts only after 60 s, the start period. A large init file can
+take longer than the check allows. Do not have anything restart the container
+then: a first start that is cut off leaves a database
+[the container refuses](#a-first-start-that-did-not-finish).
+
+**A recovery after a kill can last longer than any start period.** The server
+goes through its write-ahead log first, and how much there is depends on what
+was written since the last checkpoint. If the check fails while the log says
+`redo in progress`, let the server finish. Do not have anything restart it,
+or it starts over.
+
+### One volume, one container
+
+The container locks the volume and the database while it runs, and a second
+one on either does not start.
+
+**The lock does not reach everywhere.** It holds between containers on one
+machine. Between machines it holds only where the file system they share
+passes locks on. It does not hold on a network drive mounted with local
+locks, or between containers that each run in a virtual machine of their own.
+There, two servers on one database destroy it, so make sure yourself that
+only one runs. Between machines, let one container finish its first start
+before you start another.
+
+### Encrypted connections
+
+Put these in a folder, here `tls`: `server.crt`; `server.key`, with no
+passphrase; and this `pg_hba.conf`, which takes connections from other hosts
+only when they are encrypted:
+
+```text
+local   all all     scram-sha-256
+hostssl all all all scram-sha-256
+```
+
+Keep the `local` line, which the first start needs. As root,
+`chown 65532:65532 tls/*` and `chmod 0400 tls/*`: PostgreSQL refuses a key
+that others can read. Then add the folder to the `docker run` line, and the
+settings after the image's name:
+
+```bash
+  -v "$PWD/tls:/run/tls:ro" \
+  ghcr.io/divbast/postgres:19 \
+  -c ssl=on -c ssl_cert_file=/run/tls/server.crt -c ssl_key_file=/run/tls/server.key \
+  -c hba_file=/run/tls/pg_hba.conf
+```
+
+A client that wants to be sure it talks to your server sets
+`sslmode=verify-full` and `sslrootcert`. After you renew the certificate, send
+the container a SIGHUP, as under [Settings](#settings).
+
+### Backups
+
+A script has no one to type a password. Put it in a password file,
+`secrets/pgpass`, that holds this one line, and that belongs to uid 65532 with
+mode 0400:
+
+```text
+*:*:*:postgres:<the password>
+```
+
+The `docker run` line above mounts the whole folder, so the container has the
+file at once. In Compose, add `pgpass` to both lists of `secrets`. With Podman,
+make a secret `pgpass` from that line, and add
+`--secret pgpass,uid=65532,mode=0400`. PostgreSQL's programs do not use the
+file if others can read it.
+
+In Compose, write `docker compose exec -T` in the lines below in place of
+`docker exec` and `docker exec -i`.
+
+This backs up the database `app` to `app.dump` on the host, which only you can
+read. The last good backup stays until the new one is whole:
+
+```bash
+(umask 077 && docker exec -e PGPASSFILE=/run/secrets/pgpass postgres \
+  pg_dump --username=postgres --format=custom app > app.dump.new &&
+  mv app.dump.new app.dump)
+```
+
+Keep to `--format=custom`. `--format=tar` fails on a table that does not fit in
+`/tmp`.
+
+**A backup you have not read is not one yet.** This reads all of it, and
+changes nothing:
+
+```bash
+docker exec -i postgres pg_restore --file=/dev/null < app.dump
+```
+
+`pg_dump` leaves out the roles. To back them up, run the first command of
+[step 3](#upgrading) with `docker exec -e PGPASSFILE=/run/secrets/pgpass
+postgres` in front, without `--host` and `--output`, and send what it prints to
+a file in the same way.
+
+**To restore**, stop your applications. Rename the database you have, so that
+it is still there if the restore fails, and restore the backup beside it. The
+volume needs room for both:
+
+```bash
+docker exec -e PGPASSFILE=/run/secrets/pgpass postgres \
+  psql --username=postgres --command="ALTER DATABASE app RENAME TO app_before" &&
+docker exec -i -e PGPASSFILE=/run/secrets/pgpass postgres \
+  pg_restore --username=postgres --dbname=template1 --create --exit-on-error < app.dump
+```
+
+If the rename fails, nothing has changed: something is still connected to `app`.
+If `pg_restore` fails, `app_before` holds all you had, and `app` a part of the
+backup. **Only when `psql --list` shows `app_before`**, delete that part with
+`dropdb --username=postgres app`, and run the second command again or rename
+`app_before` back. Once you are sure of the restored database, delete
+`app_before` in the same way.
+
+On a new server, make the roles first, and run the second command alone.
+
+## Upgrading
+
+For a new minor version of PostgreSQL, start the new image on the same volume.
+Read its [release notes](https://www.postgresql.org/docs/release/) first: a few
+ask for more, such as a `REINDEX`. These two need a new database:
+
+- **a new major version**, since the image does not start on a database of
+  another one;
+- **a move from the official image, also at the same major version**
+  ([why](#what-differs-from-the-official-image)).
+
+You make a new container on a new volume, and copy the roles and the databases
+into it. The old database is only read, so you can go back. The steps were run to
+PostgreSQL 19.0 in this image, from the official image's 15.20, 18.7 and 19.0.
+
+In them, the old container is `postgres`, the database to move is `app`, and the
+first role of both is `postgres`. If yours has another name, put it after each
+`--username=`, and give the new container the same `POSTGRES_USER`. A command
+with `--host=postgres` asks for the old server's password, any other for the new
+one's. The new volume needs room for the database twice.
+
+A command that failed can be run again. To begin again before step 7, delete the
+container `postgres-new` and the volume `postgres-19-data`.
+
+1. Stop your applications, so that nothing more is written.
+
+2. Put the old container on a network with the new one. In Compose, the old
+   one's name is not `postgres` but the one `docker compose ps` shows, such as
+   `myapp-postgres-1`: put that at the end of the second line. Then start the
+   new one, with no init files. Its password file is the one made
+   [above](#docker).
+
+   ```bash
+   docker network create postgres-upgrade
+   docker network connect --alias postgres postgres-upgrade postgres
+   docker run -d --name postgres-new --network postgres-upgrade \
+     --cap-drop ALL --read-only \
+     --security-opt no-new-privileges \
+     --user 65532:65532 \
+     --tmpfs /tmp:size=16m,noexec,nosuid,nodev \
+     --shm-size 256m --stop-timeout 120 \
+     -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password \
+     -v "$PWD/secrets:/run/secrets:ro" \
+     -v postgres-19-data:/var/lib/postgresql \
+     ghcr.io/divbast/postgres:19
+   ```
+
+3. Write down the roles, with their passwords' hashes, their settings and who
+   is a member of whom:
+
+   ```bash
+   docker exec -it postgres-new psql --host=postgres --username=postgres \
+     --no-psqlrc --tuples-only --no-align --output=/var/lib/postgresql/roles.sql \
+     --command="SELECT concat_ws(' ', format('CREATE ROLE %I CONNECTION LIMIT %s', rolname, rolconnlimit),
+  CASE WHEN rolcanlogin THEN 'LOGIN' END, CASE WHEN rolsuper THEN 'SUPERUSER' END,
+  CASE WHEN rolcreatedb THEN 'CREATEDB' END, CASE WHEN rolcreaterole THEN 'CREATEROLE' END,
+  CASE WHEN rolreplication THEN 'REPLICATION' END, CASE WHEN rolbypassrls THEN 'BYPASSRLS' END,
+  CASE WHEN NOT rolinherit THEN 'NOINHERIT' END, 'PASSWORD ' || quote_literal(rolpassword),
+  'VALID UNTIL ' || quote_literal(rolvaliduntil)) || ';'
+  FROM pg_authid WHERE left(rolname, 3) <> 'pg_' AND rolname <> current_user" \
+     --command="SELECT format('ALTER ROLE %I SET %I TO %s;', rolname, name,
+  CASE WHEN name IN ('search_path', 'temp_tablespaces', 'local_preload_libraries', 'session_preload_libraries')
+  THEN array_to_string(array_replace(string_to_array(value, ', '), repeat(chr(34), 2), quote_literal('')), ', ')
+  ELSE quote_literal(value) END)
+  FROM pg_roles, unnest(rolconfig) AS line, split_part(line, '=', 1) AS name,
+  substr(line, length(name) + 2) AS value" \
+     --command="SELECT format('GRANT %I TO %I WITH ADMIN %s, INHERIT %s, SET %s;', r.rolname, m.rolname,
+  admin_option::text, coalesce(to_jsonb(a)->>'inherit_option', m.rolinherit::text),
+  coalesce(to_jsonb(a)->>'set_option', 'true'))
+  FROM pg_auth_members AS a JOIN pg_roles AS r ON r.oid = roleid JOIN pg_roles AS m ON m.oid = member
+  WHERE left(m.rolname, 3) <> 'pg_'"
+   ```
+
+   Then make them in the new database. If this fails, it has made none:
+
+   ```bash
+   docker exec -it postgres-new psql --username=postgres \
+     --no-psqlrc --set=ON_ERROR_STOP=1 --single-transaction --quiet \
+     --file=/var/lib/postgresql/roles.sql
+   ```
+
+4. Copy the database. Do both commands again for each other database, with its
+   name in place of `app`. `docker exec -it postgres-new psql --host=postgres
+   --username=postgres --list` shows them all; leave out `template0` and
+   `template1`, and `postgres` if you keep nothing in it.
+
+   The second command first deletes the database `app` in the **new**
+   container, if it is there. Never run it in the old one.
+
+   ```bash
+   docker exec -it postgres-new pg_dump --host=postgres --username=postgres \
+     --format=custom --file=/var/lib/postgresql/app.dump app
+   docker exec -it postgres-new pg_restore --username=postgres \
+     --dbname=template1 --clean --if-exists --create \
+     --exit-on-error /var/lib/postgresql/app.dump
+   ```
+
+5. Have the new server count what is in its tables, or its first queries are
+   slow:
+
+   ```bash
+   docker exec -it postgres-new vacuumdb --username=postgres --all --analyze-only
+   ```
+
+6. Check that everything is there. This counts the rows of each table in the old
+   database. Run it again without `--host=postgres` for the new one, and compare:
+
+   ```bash
+   docker exec -it postgres-new psql --host=postgres --username=postgres --dbname=app \
+     --command="SELECT oid::regclass AS table, substring(query_to_xml(format('SELECT count(*) FROM %s',
+     oid::regclass), true, true, '')::text FROM '<count>([0-9]+)') AS rows FROM pg_class
+     WHERE relkind = 'r' AND relnamespace::regnamespace::text NOT IN ('pg_catalog', 'information_schema')
+     ORDER BY relname"
+   ```
+
+   Then delete the files, one of which holds the passwords' hashes:
+
+   ```bash
+   docker run --rm --user 65532:65532 --volume postgres-19-data:/v \
+     docker.io/library/busybox sh -c 'rm /v/roles.sql /v/*.dump'
+   ```
+
+7. Put the new volume in the old one's place. The first line keeps the old
+   container from starting by itself with the machine: it would take the port
+   back, and your applications would write to the old data. In Compose, put the
+   old container's name in place of `postgres`, as in step 2.
+
+   ```bash
+   docker update --restart no postgres
+   docker stop postgres-new postgres
+   docker rm postgres-new
+   ```
+
+   With `docker run`: `docker rename postgres postgres-old`, then start yours as
+   [above](#docker), with `-v postgres-19-data:/var/lib/postgresql`.
+
+   In Compose: change `compose.yaml` to the new image and the volume
+   `postgres-19-data`, and give that `external`, **without which Compose makes a
+   new, empty volume** with a name of its own. From the official image, take the
+   whole file from [above](#compose-with-a-role-for-your-application), with these
+   changes. Then start the database alone, with `docker compose up -d postgres`.
+
+   ```yaml
+   volumes:
+     postgres-19-data:
+       external: true
+   ```
+
+8. **Before you start your applications, make sure that this container has your
+   data**: run step 6's count once more, with `postgres` in place of
+   `postgres-new` and without `--host=postgres`. In Compose, begin it with
+   `docker compose exec postgres`.
+
+   Keep the old volume until your applications have worked for a while, and the
+   old container too if its volume has no name: nothing else tells you which it
+   is. When the old container can go, `docker rm postgres-old`, which Compose has
+   done for its own, then `docker network rm postgres-upgrade`.
+
+**With rootless Podman**, a running container cannot join a network. In step 2,
+make the network, delete the old container, which keeps its named volume, and
+start it again with `--network postgres-upgrade`. For the new one, take the line
+[above](#podman) with `--name postgres-new`, that network and the new volume, and
+without `-p`. The other steps are the same, with `podman` in place of `docker`.
+
+**With a Quadlet**, systemd makes the container again at each start, so make the
+changes to the old one in its file, then run `systemctl --user daemon-reload` and
+`systemctl --user restart postgres`: `Network=postgres-upgrade` in step 2, and in
+step 7, once `postgres-new` is deleted, the new image, the new volume in place of
+the old one, and no `Network`.
+
+What the steps leave out:
+
+- the server's own settings, from `ALTER SYSTEM`, `postgresql.conf` and
+  `pg_hba.conf`;
+- tablespaces, replication slots, comments on roles, rights on settings
+  (`GRANT SET ON PARAMETER`), and what you have put into `template1`;
+- the old passwords stored as MD5: such a role is copied, but cannot log in
+  until you give it its password again.
+
+Step 3 or 4 stops, and names it, on what the image does not have:
+
+- an extension from outside PostgreSQL, such as `pgvector`;
+- one of glibc's locales other than `en_US.UTF-8` and `C.UTF-8`, such as
+  `de_DE.utf8`;
+- an old name of a time zone in a setting of a role or a database, such as
+  `US/Eastern`. Set today's name in the old database first, here
+  `America/New_York`.
+
+**Text can sort differently in a later image** in a database with one of glibc's
+locales, such as each one copied from the official image, or one of ICU's. The
+server then warns of a `collation version mismatch`. Connect to that database,
+and run `REINDEX DATABASE app` and then
+`ALTER DATABASE app REFRESH COLLATION VERSION`.
+
+## Base
+
+The image is Docker Hardened Images' (DHI's) `static` image with glibc, on
+Debian 13, with DHI's own packages `postgresql-19` and
+`postgresql-client-19` and the libraries they load. Every stage of the
+build is a DHI image, pinned by digest, and CI builds nothing until it has
+checked Docker's signature on each. `apt.lock.json` names every package at
+its exact build, with its sha256. `/var/lib/dpkg/status.d` lists each one,
+so a scanner sees it.
 
 ## The pipeline
 
 Three workflows, each a short caller of divbast/ci's reusable workflow of
 the same purpose, at one pinned release of it:
 
-- `build.yml` calls `app-check.yml` on every pull request, merge queue
-  run, daily slot and button run: lint, the image built for amd64 and arm64
-  once every image the Containerfile builds from is verified, the
-  acceptance suite against each under Docker and rootless Podman, and the
-  scan. Its `required` job is the one check `main`'s ruleset requires. From
-  the daily slot and the button, on `main`, it then calls
-  `app-publish.yml`.
-- `renovate.yml` runs Renovate, as below.
-- `stall.yml` fails, and GitHub emails you, when a Renovate pull request
-  has been open more than 14 days or red or pending for more than a day, or
-  when Renovate has not succeeded in a day.
+- `build.yml` runs on every pull request, merge queue run, daily slot and
+  button run: lint, the image built for amd64 and arm64, the acceptance
+  suite against each under Docker and rootless Podman, and the scan. Its
+  `required` job is the one check `main`'s ruleset requires. A merge never
+  publishes: the daily slot publishes `main` when it has moved since the last
+  image, and the button, a run by hand from `main`, publishes at once.
+- `renovate.yml` runs Renovate every 6 hours, after every merge, and when
+  CI finishes on one of its branches.
+- `stall.yml` fails, and GitHub emails you, when a Renovate pull request is
+  stuck, or Renovate has stopped running.
 
-### Publishing
+### Dependency updates
 
-A merge never publishes. The daily slot publishes `main` when `main` moved
-since the commit the published `:latest` was built from, and the button, a
-manual run of `build` from `main`, publishes at once.
-
-Here, the publish job calls `app-publish.yml` with `rehearse: true`. It
-decides against `ghcr.io/divbast/oci-image-template`, which has never been
-published, so every slot and button run publishes. It then starts a
-registry inside the job and publishes there instead: it pushes each
-architecture, merges them into one index under a staging tag, attests the
-index and verifies that attestation, then tags it with the version and
-`latest`, and checks both tags as an anonymous client. The attestation is
-real, signed for this repository with Sigstore. The run says
-`rehearsal: nothing was published to ghcr.io` in a warning and on its
-summary.
-
-Only this repository may rehearse: since divbast/ci v2, `rehearse: true`
-fails the publish job anywhere else.
-
-## Dependency updates
-
-Every input the Containerfile names is pinned by digest: the `golang`
-builder and the distroless runtime. The app is the standard library alone.
-The root `go.mod` requires divbast/ci and nothing else, for its package
-`supervise`, which the Node layer's PID 1 imports; `test/go.mod` and
-`layers/python/test/go.mod` require it for its harness, which the tests
-import. All three take it from the checkout in `.ci`, which Renovate's
-clone lacks: Renovate ignores the last two, and updates the root module.
-The PHP layer's fragment pins the FrankenPHP binary by the digest of
-`ghcr.io/divbast/frankenphp:baikal`,
-and the .NET, Python and Node layers' Containerfiles their Docker Hardened
-Images by tag and digest; the Node layer's pnpm is pinned by version and
-sha512, which `divbast-pins` writes from the demo's `package.json`. The
-Python layer's toolchain installs the Debian packages
-`layers/python/apt.toml` names, and only those builds: divbast/ci's
-`divbast-apt-lock` resolves them, every dependency included, for amd64 and arm64, into
-`layers/python/apt.lock.json`, each at its exact build and with its
-`.deb`'s sha256, and ci's `apt-locked` installs exactly that list.
-
-A pin only moves through a pull request, and
-[Renovate](https://docs.renovatebot.com/) opens those. It is scheduled every
-6 hours, and runs after every merge to `main`, whenever CI finishes on one
-of its branches and when the Dependency Dashboard issue is edited, from
-`.github/workflows/renovate.yml`, as the divbast org's `divbast-renovate`
-GitHub App. Its settings are divbast/renovate-config's shared presets, and
-`renovate.json` adds five rules to them: four for the Python layer's apt
-lock and its generated files, of which the one for divbast/ci's pins also
-keeps each `go.mod` tidy, and one for the root `go.mod`.
-The pull requests Renovate opens here are:
-
-- A new Go release, as a `golang` image, arrives as a pull request that
-  moves the builder's tag and digest. A new distroless image arrives as one
-  that moves its digest, and CI verifies its signature before it builds.
-- A new `:baikal` binary arrives as a pull request that moves the PHP
-  layer's digest, and a new `cc-debian13` image as one that moves the PHP
-  layer's runtime digest.
-- A new .NET SDK or ASP.NET Core image arrives as a pull request of its
-  own, since the layer builds with `TargetLatestRuntimePatch` off: the app
-  asks for x.0.0 and runs on the runtime image's newest patch, so the two
-  patches need not match. A new .NET major moves both of the layer's pins
-  in one pull request. A new Go image for its probe is one of its own.
-  dhi.io answers nothing without a login, so `renovate.yml` passes Renovate
-  the DHI login divbast/infra keeps here. The demo has no `global.json`,
-  and its target framework follows its SDK, so a .NET major moves nothing
-  else in the template.
-- A release of divbast/ci arrives as one pull request that moves every
-  workflow's pin of it together, and runs `go mod tidy` in the root
-  module, which follows ci's `supervise`, and in `test` and
-  `layers/python/test`, which follow its harness.
-- A new Go minor on the root `go.mod`'s `go` line arrives as a pull
-  request that runs `go run ./cmd/divbast-ci-checkout`, then `go mod tidy`,
-  which needs the `.ci` that command makes.
-- The toolchain in `mise.toml` and PHPStan in `layers/php/composer.lock`
-  move by pull requests of their own.
-- The Python and Node layers' pins move by the app preset's rules for
-  their paths. A new DHI Python arrives in the org preset's "DHI images
-  and packages" pull request, for both of the Python layer's images and
-  `mise.toml`'s Python, which runs `go run ./cmd/divbast-ci-checkout` and
-  `go -C .ci run ./cmd/divbast-pins -C ../layers/python`, so
-  `pyproject.toml`, `uv.lock` and `ty.toml`'s `python-version` move to
-  that Python in the same pull request. Renovate's `pep621` manager moves
-  `uv.lock` within `pyproject.toml`'s ranges, and never the ranges, which
-  are generated, and its lock file maintenance runs `uv lock --upgrade`
-  on Mondays and Tuesdays, and the resolve takes the newest releases
-  (`pyproject.toml` sets no `exclude-newer`). uv in `mise.toml` and the
-  Containerfile's uv image share the group "uv", but the image's bump
-  may come alone. The Python layer's
-  `apt.toml` moves by the org preset's managers, in that same pull
-  request: its roots, its `-dev` image with the Containerfile's, and
-  DHI's index date at most once a day, since the roots and the images
-  can each need the other's new build. That pull request runs
-  `go run ./cmd/divbast-ci-checkout`, then
-  `go -C .ci run ./cmd/divbast-apt-lock -C ../layers/python`, so
-  `apt.lock.json` moves with it, by `renovate.json`'s one rule: the
-  preset's own rule runs the same for an `apt.toml` at the root alone.
-  `cmd/divbast-ci-checkout/main.go` is a copy of divbast/ci's, byte for
-  byte, which `just lint` checks. A new DHI Node arrives as one pull
-  request for both of
-  the Node layer's images and the demo's `engines.node`, a new pnpm in
-  its `packageManager` as one that runs the layer's
-  `go run ./layers/node/cmd/divbast-pins -C layers/node`, so the
-  Containerfile's pnpm pin moves with it. divbast/ci's Renovate allows
-  each of these commands.
-
-Renovate adds its pull requests to the merge queue once every check on one
-has passed, while the repository variable `OCI_IMAGE_TEMPLATE_AUTOMERGE` is
-`enabled`. Five kinds first wait for someone to approve them on the
-Dependency Dashboard: a new major version of divbast/ci, a raise of
-`go.mod`'s `go` line, a .NET major, a Node major and a pnpm major. A Node
-major waits for the demo's `engines.node`; a pnpm major waits for someone
-to read its settings that refuse another pnpm, which
-`build/containerfile_test.go` fails until they are added. Any other value
-of the variable, or none, stops queueing from the next run, and Renovate
-goes on opening and rebasing pull requests for a person to merge:
-
-    gh variable set OCI_IMAGE_TEMPLATE_AUTOMERGE --body disabled
+Renovate opens a pull request for each pin that moves. The DHI images, the
+packages in `apt.toml` and the date of DHI's package index move together,
+and `apt.lock.json` is worked out again in that pull request. The others
+are the Rust crates in `initdb-shim/`, divbast/ci, `go.mod`'s `go` line and
+the tools in `mise.toml`.
 
 Each green update joins the merge queue of `main`, which tests it on top of
-`main` and merges it with a squash, which GitHub signs, because `main`
-accepts only signed commits. Renovate rebases an open update only when it
-conflicts with `main`. A pull request that fails in the queue is marked red
-until its next commit. A scheduled Renovate run rebuilds a failed Renovate
-pull request, up to 3 times in 7 days, and then it waits for a person.
+`main` and merges it, while the repository variable `POSTGRES_AUTOMERGE` is
+`enabled`. Any other value stops queueing from the next run:
 
-The App, the `renovate` environment holding its key,
-`OCI_IMAGE_TEMPLATE_AUTOMERGE` and this repository's rulesets are all
-managed from [divbast/infra](https://github.com/divbast/infra).
+    gh variable set POSTGRES_AUTOMERGE --body disabled
 
-## Making a new app
-
-The repository is made from this template by its entry in divbast/infra,
-which names this repository as its `template` and also gives it its
-rulesets, its `renovate` environment and its kill switch. divbast/infra's
-README says how. The copy arrives as one commit, and nothing in it is
-renamed for you. Then, in this order:
-
-0. **Go, PHP, .NET, Python or Node.** Choose once, first, since every
-   step after names the files of one of them. Each of the five deletes
-   `layers/`, so
-   `.dockerignore`'s `layers/` line goes too, with its comment. In
-   `renovate.json`, `ignorePaths` keeps `test/go.mod`, the acceptance
-   suite's own module, and drops `layers/python/test/go.mod`. Of its
-   `packageRules`, the fourth, for divbast/ci, stays in every app, and so
-   does `cmd/divbast-ci-checkout`, which it runs: it keeps `test/go.mod`
-   tidy. The first three, the Python layer's, go, and so does what the
-   divbast/ci rule has of that layer's: the `divbast-pins`
-   and `go -C layers/python/test mod tidy` commands, the `layers/python/` paths in `fileFilters`, and `python` and
-   `uv` in `installTools`. A Python app keeps some of these at its root, as
-   its steps say.
-   Only a Node app's root module imports divbast/ci, for its PID 1. So a
-   Node app keeps `go.mod` as it is, the fifth rule, for the root
-   `go.mod`, and the `go mod tidy` command, `go.mod` and `go.sum` of the
-   divbast/ci rule. Any other app deletes all of these: from `go.mod`, the
-   `require` and `replace` lines for divbast/ci, with the comment between
-   them, by hand, since `go mod tidy` leaves the `replace` line and no lint
-   fails on it; from `renovate.json`, the fifth rule, and from the
-   divbast/ci rule the `go mod tidy` command, not `go -C test mod tidy`,
-   and `go.mod` and `go.sum` in `fileFilters`, not `test/go.mod` and
-   `test/go.sum`. The descriptions follow, and so does what this README
-   and `CLAUDE.md` say of the root module.
-   With `layers/` goes the lint and verification of each layer
-   the app does not move. The
-   .NET layer's are the justfile's `dotnet-lint` recipe and the three
-   `lint` lines after PHPStan's, which run it, hadolint and
-   `docker build --check` on the layer. The Python layer's are the
-   justfile's `python-lint` recipe, the import test's Go gates in it
-   included, and the three `lint` lines after those, which run it,
-   hadolint and `docker build --check` on that layer, and `mise.toml`'s
-   ruff, ty, uv and Python, with their comments. The Node
-   layer's are the justfile's `node-lint` recipe and the `lint` line after
-   those, which runs it. What `lint`'s comment
-   says of the layers, dhi.io and the network goes with them, and so does
-   `verify-containerfiles` on `build.yml`'s `check` job, with its comment.
-   An app other than a .NET one drops the lines for a local dotnet build's
-   output as well,
-   `src/**/bin` and `src/**/obj` in `.dockerignore` and `**/src/**/bin/`
-   and `**/src/**/obj/` in `.gitignore`, each pair with its comment: kept,
-   they would hide any `bin/` or `obj/` under a `src/` of the app's own
-   from git and the build.
-   - **A Go app** keeps the Go core: `cmd/template`, `internal/server` and
-     the Containerfile as they are. Delete `layers/`, the justfile's
-     `composer install` and PHPStan lines, and `php: true` on
-     `build.yml`'s `check` job.
-   - **A PHP app** served by FrankenPHP moves `layers/php` into place:
-     `git mv layers/php/* .` (its `caddy/`, `php/`, `public/`, `rootfs/`,
-     `phpstan.neon` and Composer's files), then deletes `cmd/template`,
-     `internal/` and `layers/`, so the root module is
-     `cmd/divbast-ci-checkout` alone, whose binary `go build ./...` then
-     writes at the root: add `/divbast-ci-checkout` to `.gitignore`. In the
-     Containerfile, the
-     fragment's lines replace the Go app's, each where its comment says: the
-     `RUNTIME_IMAGE` `ARG`, the build stage and the `COPY` from it, the
-     `HEALTHCHECK` and the `ENTRYPOINT`. Its `FROM ${RUNTIME_IMAGE}` is
-     the Containerfile's own, already there, which stands in the fragment
-     for Renovate alone. The justfile's `setup` and
-     `lint` go back to `composer install` and
-     `vendor/bin/phpstan analyse --no-progress` at the root.
-     `test/acceptance/contract_test.go`'s `PID1`, `HealthCmd` and `Exec`
-     become FrankenPHP's, as the fragment's `ENTRYPOINT` and
-     `HEALTHCHECK` give them, with `Exec` its `version`.
-     [Baikal](https://github.com/divbast/baikal-oci-image) and
-     [LibreSpeed](https://github.com/divbast/librespeed-oci-image) are
-     the fully tested PHP apps to follow.
-   - **A .NET app** moves `layers/dotnet` into place, over the Go core;
-     [Prowlarr](https://github.com/divbast/prowlarr-oci-image) is the fully
-     tested .NET app to follow. The layer's `Containerfile` is a whole one,
-     written for the layout this leaves. From the repository's root:
-     1. `git rm -r cmd/template internal layers/php layers/python layers/node Containerfile`.
-     2. `git mv layers/dotnet/test/* test/`, beside `test/acceptance`, whose
-        module, `test/go.mod`, they join, and
-        `git mv layers/dotnet/cmd/* cmd/`.
-     3. `git mv layers/dotnet/Containerfile layers/dotnet/internal layers/dotnet/src .`
-        Then delete the Containerfile's opening comment, on the layer and
-        this move, which no longer holds.
-     4. `rm -rf layers`: nothing tracked is left in it, but PHPStan's
-        `vendor/` may be.
-     5. In `cmd/divbast-template/main.go` and
-        `internal/probe/probe_test.go`, drop `/layers/dotnet` from the
-        probe's import path, which leaves
-        `github.com/divbast/oci-image-template/internal/probe` for step 1
-        to rename with the module.
-     6. In the justfile, delete `composer install` from `setup` and
-        PHPStan from its comment, every `lint` line but the first, and
-        the `dotnet-lint`, `python-lint` and `node-lint` recipes. The
-        first line's `app-lint` lints the root Containerfile, now the
-        .NET one, so
-        `lint`'s comment says the Docker daemon must be logged in to
-        dhi.io for its images.
-     7. On `build.yml`'s `check` job, delete `php: true` and
-        `verify-containerfiles`, each with its comment. `dhi-username` and
-        `DHI_TOKEN` stay, since the build reads dhi.io now.
-     8. In `test/acceptance/contract_test.go`, health moves to the app
-        port, beside the page: delete the `healthPort` constant and
-        `HealthOnly404`, and set `HealthPort: 0` and
-        `HealthPath: "/healthz"`. `binary` becomes the probe,
-        `/usr/local/bin/divbast-template`, which `Exec` and `healthCmd`
-        run, and `serverArgv`, PID 1's argv, the apphost alone:
-        `[]string{"/app/bin/Template"}`. Their comments follow.
-     9. In `test/acceptance/serves_test.go`, delete `"/healthz"` from
-        `refused`, and check with `harness.StatusIs` that GET `/healthz`
-        answers 200. The comments follow here too.
-     10. Give the app's entry in divbast/infra `dhi = true`, which writes
-         the DHI login the workflows pass.
-   - **A Python app** moves `layers/python` into place, over the Go core;
-     [SABnzbd](https://github.com/divbast/sabnzbd-oci-image) is the fully
-     tested Python app to follow. The layer's `Containerfile` is a whole
-     one, written for the layout this leaves. From the repository's root:
-     1. `git rm -r cmd/template internal layers/php layers/dotnet layers/node Containerfile`.
-     2. `git mv layers/python/cmd/* cmd/`, then
-        `git mv layers/python/Containerfile layers/python/apt.toml layers/python/apt.lock.json layers/python/apt.lock.json.license layers/python/pyproject.toml layers/python/pyproject.toml.license layers/python/uv.lock layers/python/uv.lock.license layers/python/internal layers/python/app layers/python/python layers/python/ruff.toml layers/python/ty.toml .`
-        and `git mv layers/python/test/acceptance/imports test/acceptance/`,
-        where the import test joins the suite's module, `test/go.mod`, and
-        `git rm layers/python/test/go.mod`.
-        Then delete the Containerfile's opening comment, on the layer and
-        this move, which no longer holds. In `apt.toml`'s opening comment,
-        delete its last sentence, on step 0, and in the command above it
-        change `-C ../layers/python` to `-C ..`: at the root,
-        `go -C .ci run ./cmd/divbast-apt-lock -C ..` writes the lock, and
-        `app-lint` checks it.
-     3. `rm -rf layers`: nothing tracked is left in it, but PHPStan's
-        `vendor/` may be.
-     4. In `cmd/divbast-template/main.go` and
-        `internal/probe/probe_test.go`, drop `/layers/python` from the
-        import paths, which leaves
-        `github.com/divbast/oci-image-template/internal/…` for step 1 to
-        rename with the module.
-     5. In the justfile, delete `composer install` from `setup` and
-        PHPStan from its comment, every `lint` line but the first, and the
-        `dotnet-lint` and `node-lint` recipes. Of `python-lint`, keep only
-        its first line, without `cd layers/python && `, so it lints the
-        root, and run it from `lint`, after the first line, whose own Go
-        gates now reach the import test. The first
-        line's `app-lint` lints the root Containerfile, now the Python
-        one, and its apt lock, so `lint`'s comment says
-        the Docker daemon must be logged in to dhi.io for its images, and
-        that the lint needs the network, for upstream's requirements
-        files. In `ruff.toml`, the import test's script moves with it:
-        its per-file ignore names `test/acceptance/imports/imports.py`.
-     6. On `build.yml`'s `check` job, delete `php: true` and
-        `verify-containerfiles`, each with its comment. `dhi-username` and
-        `DHI_TOKEN` stay, since the build reads dhi.io now.
-     7. In `test/acceptance/contract_test.go`, health moves to the app
-        port, beside the page: delete the `healthPort` constant and
-        `HealthOnly404`, and set `HealthPort: 0` and
-        `HealthPath: "/healthz"`. `binary` becomes the probe,
-        `/usr/local/bin/divbast-template`, which `Exec` and `healthCmd`
-        run, and `serverArgv`, PID 1's argv, the demo on the venv's Python:
-        `[]string{"/app/venv/bin/python", "-OO", "/app/template/server.py"}`.
-        Their comments follow.
-     8. In `test/acceptance/serves_test.go`, delete `"/healthz"` from
-        `refused`, and check with `harness.StatusIs` that GET `/healthz`
-        answers 200. The comments follow here too.
-     9. In `renovate.json`, add the app preset's rule for
-        `layers/python/pyproject.toml` with the path at the root: the
-        `pep621` manager for `pyproject.toml`, with `rangeStrategy`
-        `in-range-only`, since divbast-pins generates its ranges. Then
-        keep three of its rules for the layer, the ones that run
-        divbast/ci's divbast-pins, their paths at the root and `-C ..` in
-        place of `-C ../layers/python`, so each runs
-        `go run ./cmd/divbast-ci-checkout`, then
-        `go -C .ci run ./cmd/divbast-pins -C ..`, both of which divbast/ci's
-        Renovate allows: the one for each `pep621` update of
-        `pyproject.toml` and its lock file maintenance, with
-        `fileFilters` `pyproject.toml` and `uv.lock`, so the build group
-        follows the source releases the lock moves to; the one for a pull
-        request that moves `dhi.io/python`, so `pyproject.toml`'s
-        `requires-python`, `uv.lock` and `ty.toml`'s `python-version`
-        move to the new Python, with `fileFilters` `pyproject.toml`,
-        `uv.lock`, `ty.toml` and `ruff.toml`; and the one for the pull
-        request that moves divbast/ci's pins, with the same
-        `fileFilters`, so the files follow a new divbast-pins, which also
-        keeps `go -C test mod tidy` last, and `test/go.mod` and
-        `test/go.sum` in its `fileFilters`. Each sets
-        `installTools` to `{ "golang": {}, "python": {}, "uv": {} }`:
-        Renovate's containerbase installs uv as a pip tool, which needs
-        Python installed first, so a rule that names uv alone fails with
-        a missing parent tool. The rule for the DHI Python image matches
-        `matchFileNames: ["Containerfile"]` alone, so it never replaces
-        the org preset's rule for `apt.toml`. The org preset moves
-        `apt.toml` and regenerates `apt.lock.json` at the root with no rule
-        of the app's.
-        A root DHI has since deleted fails the lock until Renovate's first
-        run moves it.
-     10. Give the app's entry in divbast/infra `dhi = true`, which writes
-         the DHI login the workflows pass.
-   - **A Node app** moves `layers/node` into place, over the Go core;
-     [Seerr](https://github.com/divbast/seerr-oci-image) is the fully
-     tested Node app to follow. The layer's `Containerfile` is a whole
-     one, written for the layout this leaves. From the repository's root:
-     1. `git rm -r cmd/template internal layers/php layers/dotnet layers/python Containerfile`.
-     2. `git mv layers/node/test/* test/`, beside `test/acceptance`, whose
-        module, `test/go.mod`, they join, and
-        `git mv layers/node/cmd/* cmd/`.
-     3. `git mv layers/node/Containerfile layers/node/internal layers/node/app layers/node/build layers/node/renovate-bounds.json layers/node/renovate-bounds.json.license .`
-        Then delete the Containerfile's opening comment, on the layer and
-        this move, which no longer holds.
-     4. `rm -rf layers`: nothing tracked is left in it, but PHPStan's
-        `vendor/` may be.
-     5. In `cmd/divbast-template/main.go`, drop `/layers/node` from the
-        import paths, which leaves
-        `github.com/divbast/oci-image-template/internal/…` for step 1 to
-        rename with the module.
-     6. In the justfile, delete `composer install` from `setup` and
-        PHPStan from its comment, every `lint` line but the first, and the
-        `dotnet-lint` and `python-lint` recipes. Of `node-lint`, keep only
-        its last line, with `./layers/node` as `.` and no
-        `-C layers/node`, and run it from `lint`, after the first line:
-        the first line's own gates now reach the rest, and its
-        `app-lint` lints the root Containerfile, now the Node one. So
-        `lint`'s comment says the Docker daemon must be logged in to
-        dhi.io for its images, and that the lint needs the network, for
-        the npm registry.
-     7. On `build.yml`'s `check` job, delete `php: true` and
-        `verify-containerfiles`, each with its comment. `dhi-username` and
-        `DHI_TOKEN` stay, since the build reads dhi.io now.
-     8. In `test/acceptance/contract_test.go`, health moves to the app
-        port, beside the page, and the app keeps its state on a volume at
-        `/config`, which PID 1 refuses to start without: delete the
-        `healthPort` constant and `HealthOnly404`, set `HealthPort: 0`
-        and `HealthPath: "/healthz"`, and add a `configDir = "/config"`
-        constant and a `configVolume(tb testing.TB, e harness.Engine)`
-        helper the other tests share, which returns a new volume from the
-        engine at `configDir` (`e.Volume`, then `harness.Mount{Source:
-        name, Target: configDir, Volume: true}`). `Mounts` is a function,
-        `func(tb testing.TB) []harness.Mount`, which returns that one
-        mount. `binary` becomes PID 1 and the probe,
-        `/usr/local/bin/divbast-template`, which `serverArgv`
-        (`[]string{binary, "serve"}`), `Exec` and `healthCmd` run. Their
-        comments follow.
-     9. In `test/acceptance/serves_test.go`, delete `"/healthz"` from
-        `refused`, and check with `harness.StatusIs` that GET `/healthz`
-        answers 200. There and in `stop_test.go`, give the `RunSpec`
-        `Mounts: []harness.Mount{configVolume(t, e)}`. The comments
-        follow here too.
-     10. The app preset already puts `app/package.json`'s `engines.node`
-         in the "DHI Node" group, holds its major and a pnpm major for
-         Dashboard approval, and runs `go run ./cmd/divbast-pins` when
-         `app/package.json`'s pnpm moves. Its rules for the images name
-         the template's layer alone, so in `renovate.json`, add the rule
-         that moves DHI's Node runtime and its `-dev` image in that group,
-         in one pull request with `engines.node`, with no
-         `allowedVersions`:
-
-         ```json
-         {
-           "description": "DHI's Node runtime and -dev images move together, in one pull request, with engines.node. renovate-bounds.json, which this file extends, holds them to the even Node majors engines.node admits; no rule here may set their allowedVersions, as a later rule would replace that one.",
-           "matchDatasources": ["docker"],
-           "matchPackageNames": ["dhi.io/node"],
-           "groupName": "DHI Node",
-           "commitMessagePrefix": "build:"
-         }
-         ```
-
-         The images are held to the Node majors `engines.node` admits,
-         never by a fixed regex: `go run ./cmd/divbast-pins` also writes
-         `renovate-bounds.json`, which step 3 moved to the root, from
-         `engines.node`, the even (LTS) majors the range admits, and
-         `-check` holds it there. Add
-         `github>divbast/<repository>//renovate-bounds` to
-         `renovate.json`'s `extends`, naming this repository, as Seerr's
-         does, so a new Node major is proposed once the app admits it,
-         and never before. The template's own `renovate.json` extends
-         none: the file is for the app. The app preset's post-upgrade
-         `divbast-pins` runs when `app/package.json`'s pnpm or
-         `engines.node` moves, so the bound moves with them. An app
-         built from an upstream has no `package.json` of its own, so its
-         upstream's manager runs `go run ./cmd/divbast-pins` as a
-         post-upgrade task, as Seerr's does (step 4), and the bound
-         moves with each release. An app that enables the native blocks
-         also writes the `apt.toml` its first block's comment shows, as
-         Seerr's, and generates `apt.lock.json` from it; the org preset
-         then moves both, with no rule of the app's.
-     11. Give the app's entry in divbast/infra `dhi = true`, which writes
-         the DHI login the workflows pass.
-1. **Names.** Pick the app's name, `<app>`: the image will be
-   `ghcr.io/divbast/<app>`. Set it in:
-   - `go.mod`'s module path, `github.com/divbast/<repository>`, and every
-     import of it, in `cmd/` and `internal/` and their tests, of which a
-     PHP app has none; and `test/go.mod`'s, the same with `/test` after
-     it. A suite that imports the root module also needs
-     `replace github.com/divbast/<repository> => ../` there, and Seerr's
-     `renovate.json` rule for the root `go.mod`, which also keeps
-     `test/go.mod` tidy after a Go update of the root module: in a Node
-     app it replaces the one step 0 kept, and any other app leaves out its
-     `go mod tidy` command, and `go.mod` and `go.sum` in `fileFilters`. The
-     description follows;
-   - the justfile's `APP`, from which `IMAGE`, `ARCHIVE` and `PUBLISHED`
-     follow;
-   - the Containerfile: `TEMPLATE_VERSION`, renamed `<APP>_VERSION` and set
-     to the app's version, the `LABEL`s, and the paths below;
-   - a Go app's binary, `cmd/<app>`, and `/usr/local/bin/<app>` wherever
-     the Containerfile and `test/acceptance/contract_test.go` name it;
-   - a PHP app's health probe and its endpoint,
-     `rootfs/usr/local/bin/<app>-health` and
-     `rootfs/usr/local/share/<app>-health/`, `php/<app>.ini` and the
-     served tree, `/var/www/<app>`, everywhere each is named: the
-     Containerfile, the Caddyfile, `phpstan.neon`, the probe's messages
-     and `test/acceptance/contract_test.go`;
-   - a .NET app's probe, `cmd/divbast-template` and
-     `/usr/local/bin/divbast-template`, as `divbast-<app>`, everywhere it
-     is named: the Containerfile, the probe's messages and
-     `test/acceptance/contract_test.go`. The demo keeps its names,
-     `src/Template`, `Template.csproj` and `/app/bin/Template`, until step
-     6 replaces it with the app, whose project file's name is its
-     apphost's, and so PID 1's path;
-   - a Python app's probe, `cmd/divbast-template` and
-     `/usr/local/bin/divbast-template`, as `divbast-<app>`, everywhere it
-     is named: the Containerfile, the probe's messages and
-     `test/acceptance/contract_test.go`; and the app's tree,
-     `/app/template`, as `/app/<app>`, in the Containerfile and
-     `serverArgv`;
-   - a Node app's PID 1 and probe, `cmd/divbast-template` and
-     `/usr/local/bin/divbast-template`, as `divbast-<app>`, everywhere
-     it is named: the Containerfile, its messages, its own tests, which
-     check them, and `test/acceptance/contract_test.go`;
-   - `build.yml`'s `version-arg` and `description`;
-   - this README and `CLAUDE.md`.
-2. **The crons.** Give `renovate.yml`, `build.yml`'s daily slot and
-   `stall.yml`'s check times of their own, so that none starts with another
-   repository's: GitHub starts scheduled runs late and in batches, and runs
-   that share a minute start together. Pick `renovate.yml`'s minute from
-   the free ones in [Renovate times](#renovate-times) below, then add the
-   new repository's row to that table. Keep the order: Renovate, then the
-   daily slot, then the stall check. Update the comments that give the
-   times in Melbourne, and the neighbours' times.
-3. **The kill switch.** In `renovate.yml`, replace
-   `OCI_IMAGE_TEMPLATE_AUTOMERGE`, in the job and in the comment above it,
-   with the variable the app's entry in divbast/infra names, such as
-   `LIBRESPEED_AUTOMERGE`. Do the same in this README and `CLAUDE.md`.
-4. **The upstream pin.** Pin what the app is built from in the
-   Containerfile, by version and by digest or commit, and give it a
-   Renovate manager in `renovate.json` in the same change: a `customManagers`
-   entry for an `ARG` no `FROM` reads, and a `packageRules` entry naming its
-   labels and commit prefix. LibreSpeed's `renovate.json` and its fetch
-   stage are a worked example. A .NET app's fetch stage replaces the
-   backend stage's `COPY src/ ./`, as Prowlarr's does. A Python app's
-   replaces the fetch stage's `COPY app/ /app/template/`, as SABnzbd's
-   does. One built from an upstream that ships a `requirements.txt` names
-   it in `python/sources.toml`'s `requirements`, at the commit `ARG`, and
-   Renovate's post-upgrade task for the upstream runs
-   `go run ./cmd/divbast-ci-checkout`, then
-   `go -C .ci run ./cmd/divbast-pins -C ..`, so `pyproject.toml` and
-   `uv.lock` move with each release. A
-   Node app's replaces the fetch stage's `COPY app/…`, as Seerr's does.
-   In `cmd/divbast-pins/main.go`, its `-package` flag's default becomes
-   the upstream's `package.json` URL, its commit written as the ARG's
-   `${NAME}`, so the command stays `go run ./cmd/divbast-pins`, the one
-   divbast/ci's Renovate allows, and the upstream's post-upgrade task
-   runs it, so pnpm moves with each release; `test/packagejson` then
-   reads the upstream's files at that commit, as Seerr's `test/upstream`
-   does. An app that ships the upstream's files adds the upstream's
-   licence to the Containerfile's
-   `org.opencontainers.image.licenses` `LABEL`, as `CLAUDE.md` requires.
-   Which licence each file in the repository carries is REUSE's to say, by
-   its SPDX header, not this README's.
-5. **The contract.** Set what the app's confinement contract says, in
-   `test/acceptance/contract_test.go` and in the Containerfile alike, then
-   in the tables here and in `CLAUDE.md`, the Volume row among them: the
-   `/tmp` size, the paths `HealthOnly404` asks the health port to refuse,
-   PID 1's argv, the health command, `Exec`, a binary of the app's own
-   that runs to exit 0, and the `HEALTHCHECK` timings. An app
-   with a bootstrap keeps `PID1` as the server's argv, which the bootstrap
-   execs. The template leaves the contract's optional fields unset, and an
-   app may need them: `Mounts` for a volume, so an app with `/data` mounts
-   one there; `Env` for the environment the app reads; `ExtraTCPPorts` for
-   a listener past the two ports; `Ready` for what must be true before the
-   checks run, past both ports answering; `AppProbe`, a Go main package,
-   or `PHP`, an `app.php` run under the app's PHP, for probe subcommands
-   of the app's own; and `Scenario` to run the contract once for each
-   configuration it supports. Each is
-   documented on `contract.Config`, `go -C .ci doc ./contract Config`, and
-   divbast/ci's README, under "Go", says how the package reaches the suite.
-6. **The app.** Replace the page with the app, keeping `:8080` an
-   allowlist, and give the acceptance suite a test for each thing it
-   serves. Replace the page half of the probe, and add the app's own checks
-   to `/healthz`. A Go app replaces `internal/server`; a PHP app replaces
-   `public/index.php` and the Caddyfile's `:8080` routes, and lists every
-   PHP file the image ships in `phpstan.neon`'s `paths`; a .NET app
-   deletes the demo, `src/`, which its fetch stage replaced at step 4, and
-   names the app's project where the Containerfile names
-   `Template/Template.csproj`, and its apphost wherever `/app/bin/Template`
-   is named. A Python app deletes the demo, `app/`, which its fetch stage
-   replaced at step 4, names its entry point in the `ENTRYPOINT` and
-   `serverArgv`, lists in `python/sources.toml` what it installs beyond
-   upstream's requirements, each with its reason, what it leaves out of
-   them (`leave_out`) and what it drops because a package requires it and
-   never imports it (`drop`), each with its reason, and the build backends
-   no source release's `[build-system]` names, or a bound it adds, each
-   with its reason, and runs `go run ./cmd/divbast-ci-checkout`, then
-   `go -C .ci run ./cmd/divbast-pins -C ..`. With
-   no Python of its own left, it also drops ruff and ty, the
-   `python-lint` recipe and the `lint` line that runs it, `ruff.toml` and
-   `ty.toml`. A Node app deletes the demo,
-   `app/`, which its fetch stage replaced at step 4; names its entry
-   point in `cmd/divbast-template/main.go`'s `node` and in `serverArgv`'s
-   comment, the files and folders it writes in `/config` in `written`,
-   how it stops in `internal/program` (its name in the log, the stop bound
-   and the exit codes that mean a clean stop), and what else it reads in
-   the fixed environment and the Containerfile's `ENV`; replaces the
-   probe's two halves with its own;
-   lists in `test/packagejson`'s `builtByApp` the packages its
-   `package.json` lets build; and, for native modules, enables the
-   Containerfile's three native blocks, as their comments say, naming
-   the packages in `NAMES`. Its build, if it has one, goes in a stage of
-   its own where the Containerfile's comment says.
-7. **A PHP app's own binary.** A Go or .NET app skips this. Add the app to
-   divbast/frankenphp in one pull request there:
-   - `apps/<app>.env`, holding each of `PHP_EXTENSIONS`,
-     `PHP_EXTENSION_LIBS`, `EXPECTED_EXTENSIONS` and
-     `REQUIRED_GD_FEATURES` exactly once. The first three must not be
-     empty; `REQUIRED_GD_FEATURES` is empty for an app without gd.
-     `EXPECTED_EXTENSIONS` is every module the binary loads, in lower case;
-   - `<app>` in both `app:` lists in `.github/workflows/build.yml`, the
-     `build` job's matrix (`app: [baikal, librespeed]`) and the `publish`
-     job's;
-   - a `slots-<app>` job, named `slots (<app>)`, in
-     `.github/workflows/stall.yml`, as `slots-baikal` is, with
-     `published: ghcr.io/divbast/frankenphp:<app>`;
-   - `<app>` in the list that `TestRepositoryApps`, in
-     `internal/appenv/appenv_test.go`, expects:
-     `[]string{"baikal", "librespeed"}`;
-   - frankenphp's README: a row for `:<app>` in its table of tags, and the
-     app's entry in its list of the C libraries each app builds that spc
-     takes from their newest release.
-
-   Once that merges and `ghcr.io/divbast/frankenphp:<app>` is published,
-   point the Containerfile's one `COPY --from=` at it by that digest. Until
-   then the app can keep building on `:baikal`: CI verifies the
-   attestation of any divbast/frankenphp binary.
-8. **The publish switch.** In `build.yml`'s `publish` job, set `image` to
-   `ghcr.io/divbast/<app>` and remove `rehearse: true`. Do this once the app
-   is ready to publish, not before: it is what lets the first image reach
-   `ghcr.io/divbast/<app>` and creates the package. Until then each daily
-   slot's publish job fails by design, because divbast/ci rehearses only
-   in `divbast/oci-image-template`, so a repository made from the template
-   that keeps `rehearse: true` goes red at its publish job. Once that is on
-   `main`, publish once by the button: run `build` from `main` by hand.
-   Confirm that the package is public. The run's last step pulls both tags
-   as an anonymous client, and fails while the package is private; a
-   package that starts private is made public in its settings, and the
-   button run again. **Then** turn slots on in `stall.yml`: remove its
-   `checks` line, whose default runs every check ci's `stall.yml` has
-   (open, stuck, renovate, slots, lookups and flaky), and add
-   `published: ghcr.io/divbast/<app>:latest` under its `with`. A
-   repository that sets its own list adds `flaky` to it.
-   LibreSpeed's `stall.yml` is that shape: `published` alone. In that
-   order: until the image is public, slots count every slot run since the
-   repository was made as a lost slot. Then rewrite what says the app
-   rehearses: this README's opening, "Running", where it says there is no
-   published image, and "Publishing"; `CLAUDE.md`'s opening, where it says
-   the app publishes nothing to ghcr.io, and its bullet on the rehearsal;
-   and the comment above `rehearse` in `build.yml`. The one above `checks`
-   in `stall.yml` goes with that line.
-9. **The organisation's profile.** Add the image's row to the table in
-   divbast/.github's profile README.
-
-### Renovate times
-
-Each divbast repository schedules Renovate every 6 hours at a minute of its
-own, so that GitHub's late batches do not start them together; the table
-gives one of those times for each, in UTC. divbast/ci and
-divbast/renovate-config come first, so that their releases land before the
-others run. A new repository takes a time that is not in the table, after
-the last one and before its own daily slot.
-
-| Repository | Time (UTC) | Repository | Time (UTC) |
-|---|---|---|---|
-| ci | 16:05 | renovate-config | 16:12 |
-| .github | 16:19 | infra | 16:26 |
-| frankenphp | 16:33 | baikal | 16:40 |
-| librespeed | 16:47 | oci-image-template | 16:54 |
-| writefreely | 17:01 | sonarr | 17:08 |
-| radarr | 17:15 | lidarr | 17:22 |
-| prowlarr | 17:29 | sabnzbd | 17:36 |
-| calibre | 17:43 | pisati | 17:50 |
-| bazarr | 17:57 | native-tools | 18:04 |
-| seerr | 18:11 | chromium | 18:18 |
-| changedetection | 18:25 | | |
+A new major of divbast/ci and a raise of `go.mod`'s `go` line wait for
+approval on the Dependency Dashboard first.
 
 ## Development
 
-- `just setup` fetches divbast/ci into `.ci/` at the commit the workflows
-  pin, then installs the pinned toolchain from `mise.toml` and PHPStan,
-  for the PHP layer, from `layers/php/composer.lock`. PHP and Composer
-  come from the host.
-- `just scan` reads the published image with
-  [skopeo](https://github.com/containers/skopeo), which must be on `PATH`;
-  so must it for `just ci`. CI runners already have it.
-- `just build` builds the image locally, without verifying the images it
-  builds from; `just ci-tools && .ci/bin/divbast-verify-images` does, with
-  cosign from `mise.toml`, and gh 2.102.0 or newer for a FrankenPHP
-  binary. With `-containerfile` and a layer's Containerfile,
-  `layers/dotnet/Containerfile`, `layers/python/Containerfile` or
-  `layers/node/Containerfile`, and `DHI_USERNAME` and `DHI_TOKEN` set,
-  it verifies that layer's.
-- `just test` builds, then runs the acceptance suite against the image,
-  under `ENGINE`, docker unless it says podman.
-- The Go code is three modules. The root module is the app's own code
-  and the layers'. Of it, the Node layer's PID 1 alone imports divbast/ci,
-  its package `supervise`, from `.ci`, so that command builds only after
-  `just setup`. `test`, the acceptance suite, and `layers/python/test`,
-  the Python layer's import test, import divbast/ci's harness from `.ci`.
-  An app made from the template has the first two, and the root module of
-  any but a Node app needs nothing from divbast/ci.
-- `just lint` runs every lint gate, and needs a running Docker daemon, for
-  `docker build --check`, logged in to dhi.io for the .NET, Python and
-  Node layers' images, which it reads and, for the .NET layer, runs; and
-  the network, since `app-lint` checks the Python layer's project
-  against upstream's requirements files, and `node-lint` the Node
-  layer's pnpm pin against the npm registry. `python-lint` runs ruff
-  and ty over the layer's demo, and the Go gates over its import test's
-  module, and `node-lint` the Node layer's Go
-  tests, ShellCheck and shfmt over its check scripts, hadolint and
-  `docker build --check`.
-- `just ci` runs every gate, the scan included. Run it before committing.
-
-The recipes that call GitHub, pinact's and zizmor's, read a fine-grained
-personal access token from `GITHUB_TOKEN`: divbast/ci's README says which,
-and how to pass it.
+- `just setup` fetches divbast/ci into `.ci/`, then installs the pinned
+  toolchain.
+- `just build` builds the image, `localhost/postgres:dev`. Log in with
+  `docker login dhi.io` first, since every image it starts from is Docker
+  Hardened. It does not verify those; `just ci-tools &&
+  .ci/bin/divbast-verify-images` does, with `DHI_USERNAME` and `DHI_TOKEN`
+  set.
+- `just test` builds, then runs the acceptance suite against the image.
+- `just ci` runs every gate. Run it before committing. It needs
+  [skopeo](https://github.com/containers/skopeo) on `PATH`, and a fine-grained GitHub token in `GITHUB_TOKEN`, which divbast/ci's README
+  describes.
 
 ## AI/LLM Disclosure
 
