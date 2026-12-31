@@ -28,10 +28,7 @@ jobs:
     name: stall
     uses: divbast/ci/.github/workflows/stall.yml@1ecdf402f91c23068b9cb13270e2c612dfe2bea2 # v9.50.0
     with:
-      # No slots: they count the slots that should have published, and
-      # nothing is published yet. Once the first image is public, this line
-      # goes, and published names that image instead.
-      checks: '["open","stuck","renovate","lookups","flaky"]'
+      published: ghcr.io/divbast/postgres:latest
     # Everything stall.yml's job asks for, slots or not: a called job that
     # asks for more than its caller grants fails.
     permissions:
