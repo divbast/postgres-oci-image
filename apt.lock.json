@@ -94,7 +94,7 @@
         {"package": "readline-common=8.2-6+deb13u0+dhi2", "sha256": "2142a4c0f884c0e56a18c19ff648dbb1b9076eabf625494fc5fb56b3fbed215c"},
         {"package": "zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1+dhi0", "sha256": "1d47995956eb911f3209c917d0b4b98ae2b2a0adb5216bd208e8fb6419b19540"}
       ],
-      "inputs": "sha256:31e5f9eb78e1e0cf389302d0439a2372bc4cd11afc077f9145a6925904469f89"
+      "inputs": "sha256:c4eff8ac79f843d7506af2a52de6f6dd3ca2921105ae1faf4bb6d58720d4986b"
     },
     "locale": {
       "amd64": [
@@ -107,7 +107,7 @@
         {"package": "libc-l10n=2.41-12+deb13u6+dhi3", "sha256": "89fe81db072453c6472888e821ed3a66734ca7360ea071bd4e437cf4eed61b51"},
         {"package": "locales=2.41-12+deb13u6+dhi3", "sha256": "6276aebc9a359b301bb4c744b802ad3f537e1e919878dda14ccb29dd4a32ab16"}
       ],
-      "inputs": "sha256:0aafc46dda55cbee068d49d928f83c3443b112a36d3657321a4282304c309182"
+      "inputs": "sha256:4f346190c69346a4b184a0cfbd1747aea9f42c3229d669cb3a0b2abe613e120c"
     }
   }
 }
