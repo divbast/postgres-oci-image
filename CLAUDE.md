@@ -118,7 +118,8 @@ checks Docker's signature on each before anything is built:
   four packages the Containerfile names because only `dlopen` or a data
   file leads to them, and every package that ships a library a kept file
   loads. `-x` deletes `llvmjit.so`, so LLVM and what only LLVM loads fall
-  out, whatever their names or versions. Never name them
+  out, whatever their names or versions. Never name them. It also makes
+  `/etc/localtime`, a link to UTC, without which `pg_timezone_names` fails
 - **`locale`** takes `/usr/bin/locale` and `C.utf8` from the toolchain's
   libc-bin, which must be of the runtime's glibc, or the build fails, and
   makes `en_US.utf8`
@@ -193,6 +194,10 @@ files; and last, the marks' removal.
   leaves only the lock's file on the volume. The server reads the command
   once then, on a scratch folder, and again on the real one, so that no init
   file runs on another database
+- **A write-ahead log of its own must be on a volume**, as the database must:
+  one in the container is lost with it, and the database then never starts
+  again. `POSTGRES_INITDB_WALDIR` is checked, so `--waldir` in
+  `POSTGRES_INITDB_ARGS` is refused, where nothing would check it
 - **There are two marks, and both are needed**: the file
   `.divbast-first-start` in the volume's root, which names the folders to
   empty, and the extended attribute `user.divbast.first-start` on the data

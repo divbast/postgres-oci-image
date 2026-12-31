@@ -80,8 +80,8 @@ docker exec -it postgres psql --username=postgres
 
 ### Compose, with a role for your application
 
-`postgres` is a superuser: it can read every database, and every file the
-server can. Give each application a role and a database of its own, which an
+`postgres` is a superuser: it can read every database and every file the
+server can, and run any code as the server, also with no shell. Give each application a role and a database of its own, which an
 init file can make. Put this in `init/10-app.sql`:
 
 ```sql
@@ -207,7 +207,7 @@ Later starts read `PGDATA`, and the two names, which the health check uses.
 | `POSTGRES_USER`, `POSTGRES_USER_FILE` | The first role, a superuser. `postgres` if not set |
 | `POSTGRES_DB`, `POSTGRES_DB_FILE` | The first database. The role's name if not set |
 | `POSTGRES_INITDB_ARGS`, `POSTGRES_INITDB_ARGS_FILE` | More arguments for `initdb`. Single and double quotes keep spaces in a word, and nothing is expanded |
-| `POSTGRES_INITDB_WALDIR` | A folder for the write-ahead log, such as `/var/lib/postgresql-wal` with a volume of its own |
+| `POSTGRES_INITDB_WALDIR` | A folder for the write-ahead log, on a volume, such as `/var/lib/postgresql-wal` with one of its own. Without a volume there the container does not start |
 | `POSTGRES_HOST_AUTH_METHOD` | Only `scram-sha-256`, which is also the default. For any other, mount a `pg_hba.conf` of your own, as under [Encrypted connections](#encrypted-connections) |
 | `PGDATA` | The database's folder, inside the volume |
 
@@ -279,6 +279,7 @@ put your volume's name in.
   |---|---|
   | `pg_dumpall` | `pg_dump` for each database, and the queries in [Upgrading](#upgrading) for the roles |
   | `pg_upgrade` | the steps in [Upgrading](#upgrading) |
+  | `pg_verifybackup` | `pg_verifybackup --no-parse-wal`, which checks all but the write-ahead log |
   | `pg_ctl start`; `pg_ctl restart` stops the container | `docker restart postgres` |
   | `pg_createsubscriber`, and `pg_rewind` on a server that was killed | a new copy, with `pg_basebackup` |
   | `\!`, `\e`, a command in backticks and `\o \|…` in `psql` | `psql` on another machine |
@@ -336,7 +337,8 @@ docker run … ghcr.io/divbast/postgres:19 -c max_connections=42
 ```
 
 They cannot name another data directory, and neither can a settings file: set
-`PGDATA`, to a folder inside the volume.
+`PGDATA`, to a folder inside the volume. Leave the port at 5432, where the
+health check looks: for another one, change the `-p` line.
 
 To change a setting for good without a new container, use SQL, then have the
 server read its files again:
@@ -490,8 +492,9 @@ On a new server, make the roles first, and run the second command alone.
 
 ## Upgrading
 
-A new minor version of PostgreSQL needs nothing but the new image. These two
-need a new database:
+For a new minor version of PostgreSQL, start the new image on the same volume.
+Read its [release notes](https://www.postgresql.org/docs/release/) first: a few
+ask for more, such as a `REINDEX`. These two need a new database:
 
 - **a new major version**, since the image does not start on a database of
   another one;
@@ -640,9 +643,10 @@ container `postgres-new` and the volume `postgres-19-data`.
    `postgres-new` and without `--host=postgres`. In Compose, begin it with
    `docker compose exec postgres`.
 
-   Keep the old volume until your applications have worked for a while. The old
-   container and the network can go before it: `docker rm postgres-old`, which
-   Compose has done for its own, then `docker network rm postgres-upgrade`.
+   Keep the old volume until your applications have worked for a while, and the
+   old container too if its volume has no name: nothing else tells you which it
+   is. When the old container can go, `docker rm postgres-old`, which Compose has
+   done for its own, then `docker network rm postgres-upgrade`.
 
 **With rootless Podman**, a running container cannot join a network. In step 2,
 make the network, delete the old container, which keeps its named volume, and
@@ -653,8 +657,8 @@ without `-p`. The other steps are the same, with `podman` in place of `docker`.
 **With a Quadlet**, systemd makes the container again at each start, so make the
 changes to the old one in its file, then run `systemctl --user daemon-reload` and
 `systemctl --user restart postgres`: `Network=postgres-upgrade` in step 2, and in
-step 7, once `postgres-new` is deleted, the new volume in place of the old one and
-no `Network`.
+step 7, once `postgres-new` is deleted, the new image, the new volume in place of
+the old one, and no `Network`.
 
 What the steps leave out:
 
@@ -665,16 +669,19 @@ What the steps leave out:
 - the old passwords stored as MD5: such a role is copied, but cannot log in
   until you give it its password again.
 
-`pg_restore` stops on a database that needs what the image does not have:
+Step 3 or 4 stops, and names it, on what the image does not have:
 
 - an extension from outside PostgreSQL, such as `pgvector`;
 - one of glibc's locales other than `en_US.UTF-8` and `C.UTF-8`, such as
-  `de_DE.utf8`.
+  `de_DE.utf8`;
+- an old name of a time zone in a setting of a role or a database, such as
+  `US/Eastern`. Set today's name in the old database first, here
+  `America/New_York`.
 
-**A copied database keeps its locale.** If that is one of glibc's, as in the
-official image, a later image can sort text differently, and the server then
-warns of a `collation version mismatch`. Connect to that database, and run
-`REINDEX DATABASE app` and then
+**Text can sort differently in a later image** in a database with one of glibc's
+locales, such as each one copied from the official image, or one of ICU's. The
+server then warns of a `collation version mismatch`. Connect to that database,
+and run `REINDEX DATABASE app` and then
 `ALTER DATABASE app REFRESH COLLATION VERSION`.
 
 ## Base
