@@ -119,7 +119,8 @@ checks Docker's signature on each before anything is built:
   file leads to them, and every package that ships a library a kept file
   loads. `-x` deletes `llvmjit.so`, so LLVM and what only LLVM loads fall
   out, whatever their names or versions. Never name them. It also makes
-  `/etc/localtime`, a link to UTC, without which `pg_timezone_names` fails
+  `/etc/localtime`, a copy of UTC, without which `pg_timezone_names` fails.
+  Never a link: a host's file mounted there would then take UTC's place
 - **`locale`** takes `/usr/bin/locale` and `C.utf8` from the toolchain's
   libc-bin, which must be of the runtime's glibc, or the build fails, and
   makes `en_US.utf8`
