@@ -7,8 +7,7 @@ PostgreSQL 19, for general use, in a container image that runs at zero
 Linux capabilities, with no new privileges, on a read-only root filesystem
 as uid 65532, with no shell. The image will be `ghcr.io/divbast/postgres`;
 nothing is published yet. PID 1, `divbast-postgres serve`, makes a database
-on an empty volume and starts the server on it. The acceptance suite does
-not run divbast/ci's contract suite yet.
+on an empty volume and starts the server on it.
 
 The organisation's settings, rulesets and Renovate wiring live in
 `divbast/infra`.
@@ -43,18 +42,26 @@ this project's one record of LLM involvement.
 
 ## The confinement contract
 
-A change that breaks any of these is a breaking change.
+These are the guarantees the image makes. A change that breaks any of them
+is a breaking change. `TestContract` runs divbast/ci's contract suite on it.
 
 | Property | Value |
 |---|---|
-| Capabilities, privileges | **none** (`--cap-drop ALL`), **no new ones**, under the engine's default **seccomp** filter |
+| Capabilities | **none** (`--cap-drop ALL`) |
+| Privileges | **no new ones** (`--security-opt no-new-privileges`), under the engine's default **seccomp** filter |
 | Root filesystem | **read-only** |
 | User | uid/gid **65532**, never root |
-| Port | **5432**, and no other |
-| tmpfs required | exactly one: `/tmp`, `noexec,nosuid,nodev`, which holds the Unix socket |
-| Volume | **`/var/lib/postgresql`**, with the database in `/var/lib/postgresql/<major>/docker`. No `VOLUME` instruction |
+| Port | **5432**, and no other, TCP or UDP |
+| tmpfs required | exactly one: `/tmp`, at **16 MiB**, `noexec,nosuid,nodev`, which holds the Unix socket |
+| Volume | **`/var/lib/postgresql`**, with the database in `/var/lib/postgresql/<major>/docker`. **No `VOLUME`** instruction |
 | Outbound network | **none** |
 | Shell, package manager | **none** |
+| Processes | PID 1, `divbast-postgres serve`; under it PostgreSQL's server, and on a first start `initdb` and the client programs |
+| Healthy | `divbast-postgres health`: `pg_isready` on the socket says that the server takes connections. There is **no HTTP** |
+| Engine healthcheck | Docker runs it by itself, with a start period of **60 s**. **Podman does not**: pass `--health-cmd` |
+| Stop | SIGTERM or SIGINT is the server's **fast shutdown**, exit 0; a first start that is stopped exits 1 |
+| One container | a second one on the same volume or database is **refused** |
+| The database | PID 1 **never deletes** one |
 
 - **Nothing may add a shell or a package manager to the final image.**
   What needs a shell in PostgreSQL does not work, by decision, but for
@@ -63,6 +70,31 @@ A change that breaks any of these is a breaking change.
   `postgres -V` and prints the number, and that tags the image. No test
   holds a number; `PG_MAJOR` and the packages' names in `apt.toml` hold
   the major
+
+### The numbers behind it
+
+Measured on an Apple M5 Max, in OrbStack's Linux VM with 18 CPUs, while other
+work ran. amd64 is emulated there.
+
+| What | arm64 | amd64 |
+|---|---|---|
+| First start with two init files, five times | 2.1 to 2.5 s | 3.0 to 3.7 s |
+| The same with `--cpus 0.5`, and `0.1` | 3.2 s, and 7.1 s | 7.1 s, and **43 s** |
+| Recovery after a kill, 1.3 GB of log written | 2.1 to 2.3 s | 3.5 to 4.1 s |
+| Recovery with `max_wal_size=16GB`, 2.7 GB to go through | 11 s | |
+| Stop of an idle server | 0.14 to 0.18 s | 0.15 to 0.17 s |
+| Stop with 2 GB of `shared_buffers` to write | 2.7 s | |
+
+- **`/tmp` is 16 MiB.** A first start with an archive that unpacks to 20 MiB
+  works with 8 KiB, and fails with 4 KiB. After it, `/tmp` holds the socket and
+  its lock file, one page. PostgreSQL's own temporary files are on the volume.
+  The rest is room to spare, and the suite runs with the same size
+- **The start period is 60 s**, over the slowest first start above. Too short
+  only marks a slow container unhealthy, and too long hides a broken one. No
+  start period covers every recovery: its length depends on the log written
+  since the last checkpoint
+- **The stop has no setting in the image.** Docker's 10 s are the operator's to
+  raise, and the README's examples allow 120 s
 
 ## How the image is built
 
@@ -100,6 +132,9 @@ checks Docker's signature on each before anything is built:
   `build/check-imports.sh`, which fails when `initdb` stops calling `popen`
   or `system`. The image takes the tree
   from here alone
+- The final stage adds `openssl.cnf`, which turns on OpenSSL's **legacy
+  provider**. The package ships the provider, and nothing loads it without that
+  file: `pgcrypto` then has no Blowfish and no DES. `TestTools` holds it
 - **`launcher`** builds `divbast-postgres`, static, from `cmd/`, `internal/` and
   divbast/ci's `supervise`, with `PG_MAJOR` built in
 
@@ -208,6 +243,15 @@ itself. It is for `initdb` alone, never for the server.
   quote parser
 - It depends on the `libc` and `nix` crates alone. `unsafe` is for the
   calls into the C library, each with its reason beside it
+
+### The README's upgrade steps
+
+`TestUpgrade` runs them between two containers, and checks that the README has
+each command word for word, but for line breaks. The SQL and the arguments are
+the test's: change them there first, and then in the README. Both containers
+run one image, so the test does not show a move between majors: run the steps
+by hand from the last major to a new one. `pg_dump` and `pg_dumpall` can write
+new kinds of role setting, so compare the queries with `pg_dumpall.c` then.
 
 ## Where the shared parts live
 

@@ -216,14 +216,13 @@ func TestFirstStartRefuses(t *testing.T) {
 func TestInitFiles(t *testing.T) {
 	t.Parallel()
 	e, image := underTest(t)
-	filler := strings.Repeat("-- "+strings.Repeat("x", 1020)+"\n", 12<<10)
+	filler := strings.Repeat("-- "+strings.Repeat("x", 1020)+"\n", 20<<10)
 	spec := withFiles(t, onVolume(image, emptyVolume(t, e), volumeRoot), initFolder, map[string]string{
 		"10-table.sql":    "CREATE TABLE step (id serial, name text); INSERT INTO step (name) VALUES ('10');",
 		"20-large.sql.gz": zipped(t, filler+"INSERT INTO step (name) VALUES ('20');\n"),
 		"30-last.sql":     "INSERT INTO step (name) VALUES ('30');",
 		"README":          "INSERT INTO step (name) VALUES ('README');",
 	})
-	spec.Confine = harness.Contract("8m")
 	spec.Env["POSTGRES_DB"] = "app"
 	c := startHealthy(t, e, spec)
 	app := superuser

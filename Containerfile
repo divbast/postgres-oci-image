@@ -273,8 +273,10 @@ EXPOSE 5432
 # Exec form: the shell form would need /bin/sh, which the image does not
 # have. health runs pg_isready within its own 8 s, under the 10 s timeout.
 # It passes once the server takes connections: after a kill, not before the
-# server has gone through its write-ahead log. Podman reads no HEALTHCHECK
-# from an image published as an OCI index: its users pass the same array as
+# server has gone through its write-ahead log. The slowest first start
+# measured took 43 s, on a tenth of a CPU under emulation, so the start
+# period is 60 s: CLAUDE.md has the numbers. Podman reads no HEALTHCHECK from
+# an image published as an OCI index: its users pass the same array as
 # --health-cmd.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD ["/usr/local/bin/divbast-postgres", "health"]

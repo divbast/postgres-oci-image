@@ -19,8 +19,8 @@ const (
 	volumeRoot = "/var/lib/postgresql"
 	// preload is the library that stands in for the shell under initdb.
 	preload = "/usr/lib/divbast-postgres/divbast-initdb.so"
-	// tmpfsSize is /tmp's size.
-	tmpfsSize = "64m"
+	// tmpfsSize is /tmp's size, as every example in the README has it.
+	tmpfsSize = "16m"
 	// within bounds each wait for something that takes a few seconds on an
 	// idle machine, such as a first start.
 	within = 5 * time.Minute
