@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: 2026 Aryan Ameri <github@aryan.ameri.coffee>
+
+# OpenSSL's settings, for PostgreSQL's server and its clients. The legacy
+# provider holds the old ciphers pgcrypto offers by name, such as Blowfish
+# (bf) and DES, and OpenSSL loads it only when this file says so. The default
+# provider has to be named too: OpenSSL activates it by itself only where
+# no other one is. TLS takes nothing from the legacy provider.
+
+openssl_conf = settings
+
+[settings]
+providers = providers
+
+[providers]
+default = active
+legacy = active
+
+[active]
+activate = 1

@@ -239,6 +239,9 @@ ARG PG_MAJOR
 # checked them, with their entries in /var/lib/dpkg/status.d.
 COPY --from=libcheck /out /
 COPY --from=launcher /out/divbast-postgres /usr/local/bin/divbast-postgres
+# Turns OpenSSL's legacy provider on, which pgcrypto's older ciphers need,
+# in the one file the libraries look for
+COPY openssl.cnf /usr/lib/ssl/openssl.cnf
 COPY --from=libcheck --chown=65532:65532 /volumes/ /var/lib/
 
 # PostgreSQL's own programs are on PATH, and find the server's socket in
