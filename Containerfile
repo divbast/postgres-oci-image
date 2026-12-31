@@ -52,7 +52,7 @@ RUN apt-locked download closure /tmp/debs; \
     done; \
     rm -rf /out/usr/share/man /out/usr/share/lintian /out/usr/share/bug /tmp/ctl /tmp/debs /var/lib/apt/lists/*
 
-# Only the packages the image uses ship: prune.sh keeps PostgreSQL's two
+# Only the packages the image uses ship: ci's prune keeps PostgreSQL's two
 # packages, those named below, and every package that ships a library an
 # ELF file of a kept package loads, traced by the runtime's own loader in a
 # chroot of the image's tree, and deletes the rest, with their status.d
@@ -77,7 +77,9 @@ FROM closure AS prune
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG PG_MAJOR
 COPY --from=runtime / /check/
-COPY build/prune.sh /usr/local/bin/prune
+# divbast-ci is the named build context ci's builds pass, which hadolint cannot know
+# hadolint ignore=DL3022
+COPY --from=divbast-ci share/closure/prune share/closure/libcheck /usr/local/bin/
 RUN find /out ! -type d -printf '%P\n' >/tmp/added; \
     while read -r f; do \
         if [[ -e "/check/${f}" || -L "/check/${f}" ]]; then \
@@ -88,7 +90,6 @@ RUN find /out ! -type d -printf '%P\n' >/tmp/added; \
     lib="/usr/lib/postgresql/${PG_MAJOR}/lib"; \
     rm -rf "/out${lib}/bitcode" "/out${lib}/llvmjit_types.bc"; \
     cp -a /out/. /check/; \
-    cp /usr/bin/env /check/tmp/env; \
     prune /check /out /lists -x "${lib}/llvmjit.so" \
         "postgresql-${PG_MAJOR}" "postgresql-client-${PG_MAJOR}" \
         openssl-provider-legacy libsasl2-modules-db readline-common libaudit-common; \
@@ -180,42 +181,10 @@ COPY --from=runtime / /check/
 COPY --from=locale /out/ /out/
 COPY --from=library /out/ /out/
 COPY build/check-imports.sh /usr/local/bin/check-imports
-RUN bin="/check/usr/lib/postgresql/${PG_MAJOR}/bin"; \
-    cp -a /out/. /check/; \
-    check-imports "${bin}/initdb"; \
-    cp /usr/bin/env /check/tmp/env; \
-    interp=$(readelf -lW "${bin}/postgres" | sed -n 's/.*Requesting program interpreter: \(.*\)\]$/\1/p'); \
-    printf '\177ELF' >/tmp/elf; \
-    files=0; \
-    : >/tmp/missing; \
-    find /out -type f -printf '%P\0' >/tmp/added; \
-    while IFS= read -r -d '' f; do \
-        cmp -s -n 4 "/check/${f}" /tmp/elf || continue; \
-        dynamic=$(readelf -d "/check/${f}" 2>/dev/null || true); \
-        [[ "${dynamic}" == *"(NEEDED)"* ]] || continue; \
-        files=$((files + 1)); \
-        if ! chroot /check /tmp/env LD_TRACE_LOADED_OBJECTS=1 "${interp}" "/${f}" >/tmp/list 2>&1; then \
-            echo "/${f}: the loader failed on it" >>/tmp/missing; \
-            sed "s|^|/${f}: |" /tmp/list >>/tmp/missing; \
-        fi; \
-        grep 'not found' /tmp/list | sed "s|^|/${f}: |" >>/tmp/missing || true; \
-    done </tmp/added; \
-    if [[ -s /tmp/missing ]]; then \
-        sort -u /tmp/missing >&2; \
-        echo "ERROR: these files need libraries the image does not ship" >&2; \
-        exit 1; \
-    fi; \
-    if ((files == 0)); then \
-        echo "ERROR: no ELF file that names a library was found, so nothing was checked" >&2; \
-        exit 1; \
-    fi; \
-    echo "${files} ELF files find every library they need"; \
-    find /check -xdev ! -type l -perm /6000 -printf '/%P\n' >/tmp/setid; \
-    if [[ -s /tmp/setid ]]; then \
-        sed 's/^/ERROR: setuid or setgid: /' /tmp/setid >&2; \
-        exit 1; \
-    fi; \
-    rm -rf /check /tmp/added /tmp/elf /tmp/list /tmp/missing /tmp/setid; \
+RUN cp -a /out/. /check/; \
+    check-imports "/check/usr/lib/postgresql/${PG_MAJOR}/bin/initdb"; \
+    libcheck /check /out; \
+    rm -rf /check; \
     install -d -m 0700 /volumes/postgresql /volumes/postgresql-wal
 
 # divbast-postgres, the image's own command, from this repository's Go
