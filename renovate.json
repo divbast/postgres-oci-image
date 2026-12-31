@@ -3,7 +3,47 @@
   "extends": ["github>divbast/renovate-config", "github>divbast/renovate-config:app"],
   "description": "ignorePaths replaces the presets' list, since Renovate does not merge the option, so it is that list with test/go.mod added. test/go.mod replaces github.com/divbast/ci with ../.ci, the checkout just setup makes. Renovate's clone has no .ci, so Go cannot load the module there and Renovate leaves it alone. The rule below for divbast/ci keeps it tidy instead.",
   "ignorePaths": ["**/node_modules/**", "**/bower_components/**", "**/vendor/**", "**/examples/**", "**/__tests__/**", "**/__fixtures__/**", "**/.mise/locks/**", "**/.config/mise/locks/**", "test/go.mod"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "PostgreSQL's major version: ARG PG_MAJOR, and the README's image tags, data folders and package names, from PostgreSQL's own release tags. A release is tagged REL_19_0, and a beta or release candidate REL_19_BETA1 or REL_19_RC1, so extractVersion takes the major of a finished release and no other. A new minor of the same major changes nothing here: it comes with DHI's packages in apt.toml.",
+      "managerFilePatterns": ["/^Containerfile$/", "/^README\\.md$/"],
+      "matchStrings": ["(?:ARG PG_MAJOR=|\\(https://www\\.postgresql\\.org\\) |ghcr\\.io/divbast/postgres:|/var/lib/postgresql/|/v/|`postgresql-(?:client-)?)(?<currentValue>\\d+)"],
+      "depNameTemplate": "postgres",
+      "packageNameTemplate": "postgres/postgres",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^REL_(?<version>\\d+)_\\d+$"
+    },
+    {
+      "customType": "regex",
+      "description": "The same major in apt.toml, where it is part of the two packages' names. The new names are written with no version, since the old major's is not theirs, and divbast/ci's divbast-apt-lock fills in the newest one DHI has. The pattern matches an empty version too, or Renovate could not confirm its own edit. divbast/renovate-config's manager moves the version within a major.",
+      "managerFilePatterns": ["/^apt\\.toml$/"],
+      "matchStrings": ["\"(?<depName>postgresql(?:-client)?)-(?<currentValue>\\d+)=[^\"]*\""],
+      "packageNameTemplate": "postgres/postgres",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^REL_(?<version>\\d+)_\\d+$",
+      "autoReplaceStringTemplate": "\"{{{depName}}}-{{{newValue}}}=\""
+    }
+  ],
   "packageRules": [
+    {
+      "description": "A new PostgreSQL major moves the Containerfile, apt.toml and the README in one pull request, and waits for approval on the Dependency Dashboard: an operator has to move each database to it by hand. Until DHI has its packages the lock cannot be written, and the pull request fails. Once approved it merges when its checks pass, so CLAUDE.md says what to try first. The commands are those of divbast/renovate-config's rule for apt.toml, and this rule replaces that one here, since Renovate does not merge the two: divbast-apt-lock writes the packages' versions into apt.toml with the lock, so both files are committed.",
+      "matchPackageNames": ["postgres/postgres"],
+      "groupName": "PostgreSQL",
+      "commitMessagePrefix": "build:",
+      "dependencyDashboardApproval": true,
+      "postUpgradeTasks": {
+        "commands": ["go run ./cmd/divbast-ci-checkout", "go -C .ci run ./cmd/divbast-apt-lock -C .."],
+        "fileFilters": ["apt.toml", "apt.lock.json"],
+        "executionMode": "branch",
+        "installTools": { "golang": {} }
+      }
+    },
+    {
+      "description": "Subject prefix for the crates of divbast-initdb.so, which are inputs of the image's build, as divbast/renovate-config gives the images. It has none for Cargo.",
+      "matchManagers": ["cargo"],
+      "commitMessagePrefix": "build:"
+    },
     {
       "description": "dhi.io/static, the runtime, names its tags by date, as 20250419-glibc-debian13, and docker versioning reads the date as the major version, so a newer dated tag is a major increment in the thousands. Renovate's default maxMajorIncrement of 500 would skip it without a word, and the runtime's glibc, CA certificates and time zones would stay on the old tag once Docker stops rebuilding it. 0 lifts the limit for this image alone, so a new dated tag on the same line, -glibc-debian13, arrives as a pull request like any other update.",
       "matchDatasources": ["docker"],

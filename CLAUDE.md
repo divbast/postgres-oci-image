@@ -3,7 +3,7 @@
 
 # postgres-oci-image
 
-PostgreSQL 19, for general use, in a container image that runs at zero
+PostgreSQL, for general use, in a container image that runs at zero
 Linux capabilities, with no new privileges, on a read-only root filesystem
 as uid 65532, with no shell. The image will be `ghcr.io/divbast/postgres`;
 nothing is published yet. PID 1, `divbast-postgres serve`, makes a database
@@ -256,6 +256,11 @@ then in the README. The other steps, and those for Compose and Podman, no test
 holds. Both containers run one image, so the test does not show a move between
 majors: run all the steps by hand from the last major to a new one. `pg_dump` and `pg_dumpall` can write
 new kinds of role setting, so compare the queries with `pg_dumpall.c` then.
+
+Renovate offers a new major on the Dependency Dashboard, and once approved it
+merges like any other update, so run the steps before that. For an image to run
+them with, change `PG_MAJOR` and the two names in `apt.toml`, each with no
+version after its `=`, and run `divbast-apt-lock` and `just build`.
 
 ## Where the shared parts live
 
