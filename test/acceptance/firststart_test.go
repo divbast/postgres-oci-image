@@ -71,6 +71,7 @@ func TestFirstStart(t *testing.T) {
 	probed(t, c)
 	harness.Equal(checks, "the locale is PostgreSQL's own", "b C.UTF-8 UTF8", query(t, c,
 		"SELECT concat_ws(' ', datlocprovider, datlocale, pg_encoding_to_char(encoding)) FROM pg_database WHERE datname = 'postgres'"))
+	harness.Equal(checks, "the time zones have their names", "t", query(t, c, "SELECT count(*) > 300 FROM pg_timezone_names"))
 	harness.Equal(checks, "the server listens on every address", "*", query(t, c, "SHOW listen_addresses"))
 	harness.Equal(checks, "the network needs a password", "scram-sha-256", query(t, c,
 		"SELECT string_agg(auth_method, ' ') FROM pg_hba_file_rules WHERE type = 'host' AND database = '{all}' AND address = 'all'"))

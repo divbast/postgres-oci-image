@@ -26,8 +26,10 @@ func tool(t *testing.T, c *harness.Container, stdin io.Reader, argv ...string) {
 }
 
 // TestTools runs PostgreSQL's programs in the container as an operator does,
-// with exec and no shell, and uses two contrib extensions in the database
-// one of them made: pg_trgm and pgcrypto. Blowfish, which OpenSSL has in its
+// with exec and no shell. The database one of them made takes every
+// extension the image has, so none has lost a file, but for one whose file
+// DHI's package has never had, and uses two of them:
+// pg_trgm and pgcrypto. Blowfish, which OpenSSL has in its
 // legacy provider alone, does not work, since that also lets outdated ciphers
 // into TLS. Another container then takes the volume, as after an update of the
 // image, with the settings that turn the provider on: Blowfish works, and the
@@ -41,8 +43,10 @@ func TestTools(t *testing.T) {
 	tool(t, c, strings.NewReader(password+"\n"), "createdb", "--username=postgres", "app")
 	app := superuser
 	app.Database = "app"
-	app.query(t, c, "CREATE EXTENSION pg_trgm")
-	app.query(t, c, "CREATE EXTENSION pgcrypto")
+	app.query(t, c, `DO $$ DECLARE x text; BEGIN
+		FOR x IN SELECT name FROM pg_available_extensions WHERE name <> 'pg_stash_advice' LOOP
+			EXECUTE format('CREATE EXTENSION IF NOT EXISTS %I CASCADE', x);
+		END LOOP; END $$`)
 	app.query(t, c, "CREATE TABLE kept AS SELECT encrypt('a row', 'key', 'aes') AS packed")
 	_, err := app.ask(t.Context(), c, "SELECT encrypt('a row', 'key', 'bf')")
 	harness.Contains(t, "Blowfish is off", "Cipher cannot be initialized", fmt.Sprint(err))

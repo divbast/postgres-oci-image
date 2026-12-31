@@ -61,7 +61,9 @@ RUN apt-locked download closure /tmp/debs; \
 # provider, SASL's module for its own password file, readline's key
 # bindings and the audit library's settings. readline reads its bindings
 # from /etc/inputrc, where the package's maintainer script would copy them,
-# so this stage does. PostgreSQL's just-in-time
+# so this stage does. The runtime's /usr/share/zoneinfo/localtime leads to
+# /etc/localtime, which the runtime lacks, and pg_timezone_names fails on a
+# zone it cannot read, so this stage makes that too. PostgreSQL's just-in-time
 # compiler does not ship: with llvmjit.so gone, LLVM and what only LLVM
 # loads are dropped by themselves, whatever version they are, and the
 # bitcode the compiler reads goes too. PostgreSQL runs every query without
@@ -89,6 +91,7 @@ RUN find /out ! -type d -printf '%P\n' >/tmp/added; \
         "postgresql-${PG_MAJOR}" "postgresql-client-${PG_MAJOR}" \
         openssl-provider-legacy libsasl2-modules-db readline-common libaudit-common; \
     install -D -m 0644 /out/usr/share/readline/inputrc /out/etc/inputrc; \
+    ln -s /usr/share/zoneinfo/Etc/UTC /out/etc/localtime; \
     find /out ! -type l -perm /6000 -exec chmod ug-s {} +; \
     rm -rf /check /tmp/added
 
