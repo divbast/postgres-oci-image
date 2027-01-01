@@ -18,7 +18,7 @@ FROM dhi.io/static:20250419-glibc-debian13@sha256:d0c4f2aa83bcc606bbad05545c3733
 # Debian's sources are deleted first, so apt takes nothing DHI does not
 # build, and a package DHI does not build fails the build rather than
 # coming from Debian.
-FROM dhi.io/golang:1.27.5-debian13-dev@sha256:0086fc9b82bbd5bc909684fbda23dbdbd7240afbd31ad81a64f6ed8d325968ed AS toolchain
+FROM dhi.io/golang:1.27.5-debian13-dev@sha256:fd55930bc912d95b622025d9b92fd194423fd4dcd41fe19c76cf23d1b8510313 AS toolchain
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN rm /etc/apt/sources.list.d/debian.sources
 
@@ -137,7 +137,7 @@ RUN apt-locked install locale; \
 # build fails when one of cargo tree's lines is not read. Rust's standard
 # library is linked in too, and is not listed, as Cargo.lock has no entry
 # for it: its version is this stage's Rust.
-FROM dhi.io/rust:1.101.0-debian13-dev@sha256:7d8801065467c1907daa221b24e0b5e53757f23a8f7f4844cbbacc5d4ec6e8bb AS library
+FROM dhi.io/rust:1.101.0-debian13-dev@sha256:a5597617e60389f348be490c1347bf32b225988e211722a981cce0508bc89845 AS library
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG PG_MAJOR
 WORKDIR /src
